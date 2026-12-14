@@ -9,6 +9,7 @@ from threading import Lock
 from urllib.parse import parse_qsl, urlsplit
 
 from bridge import reply_text
+from usage_tokens import reply_tokens
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -194,17 +195,10 @@ def _visible(reply, protocol, clean):
     return ""
 
 
-def _usage(reply):
-    counts = reply.get("usage") or reply.get("usageMetadata")
-    if not isinstance(counts, dict):
-        return ""
-    values = []
-    for name, keys in (("输入", ("input_tokens", "prompt_tokens", "promptTokenCount")),
-                       ("输出", ("output_tokens", "completion_tokens", "candidatesTokenCount")),
-                       ("合计", ("total_tokens", "totalTokenCount"))):
-        value = next((counts[k] for k in keys if type(counts.get(k)) is int), None)
-        if value is not None:
-            values.append(f"{name} {value:,}")
+def _usage(reply, protocol):
+    counts = reply_tokens(reply, protocol)
+    fields = (("输入", counts.input), ("输出", counts.output), ("合计", counts.total))
+    values = [f"{name} {value:,}" for name, value in fields if value is not None]
     return " · ".join(values) + " Token" if values else ""
 
 
@@ -233,5 +227,6 @@ class QuestionTrace:
         return QuestionReport(self.started, clean(provider.name), clean(provider.model), provider.protocol,
                               source, status, self.upstream_status, elapsed, question, body,
                               _visible(self.raw_reply, provider.protocol, clean), _visible(self.result, source, clean),
-                              result, images, clean(error), _usage(self.raw_reply or {}), skipped, self.digest,
+                              result, images, clean(error), _usage(self.raw_reply or {}, provider.protocol),
+                              skipped, self.digest,
                               retries=clean(self.retries))

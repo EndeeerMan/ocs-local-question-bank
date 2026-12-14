@@ -109,7 +109,9 @@ class DesktopTests(unittest.TestCase):
         with socket.socket() as temp:
             temp.bind(("127.0.0.1", 0))
             port = temp.getsockname()[1]
-        self.app = App(root, Settings(port=port, token="local-only"))
+        self.app = App(root, Settings(port=port, token="local-only", log_directory=folder))
+        self.addCleanup(self.app.journal.close)
+        self.addCleanup(self.app.usage.close)
         self.addCleanup(self.app.proxy.stop)
 
     def test_local_retry_setting_persists_and_updates_running_server(self):
@@ -181,6 +183,27 @@ class DesktopTests(unittest.TestCase):
         app.delete(0)
         self.assertFalse(load(self.path).providers)
         self.dialog.assert_not_called()
+
+    def test_failed_delete_preserves_running_provider(self):
+        app = self.app
+        app.key.set("first-secret")
+        app.commit(True)
+        app.new()
+        app.name.set("备用服务商")
+        app.key.set("second-secret")
+        app.commit(False)
+        original, server = app.config, app.proxy.server
+        self.assertIsNotNone(server)
+        with patch("ui.save", side_effect=OSError("locked")):
+            app.delete(original.active)
+        self.dialog.assert_called_once()
+        self.assertIs(app.proxy.server, server)
+        self.assertIs(server.config, original)
+        self.assertIs(app.config, original)
+        self.assertEqual(load(self.path), original)
+        app.delete(original.active)
+        self.assertIsNone(app.proxy.server)
+        self.assertEqual(load(self.path).current.name, "备用服务商")
 
     def test_protocol_preview_and_ocs_editor(self):
         import tkinter as tk

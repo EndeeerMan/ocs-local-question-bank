@@ -4,8 +4,15 @@ import tkinter as tk
 from tkinter import font, ttk
 from urllib.parse import urlsplit
 
-from campus_ui import BLUE, CONTROL, FONT, INK, MUTED, SELECTED, WHITE, icon, outline
+from campus_ui import (ACCENT, BLUE, CONTROL, FONT, INK, LINE, MUTED, SELECTED, WHITE,
+                       icon, outline, protocol_icon)
 from settings import PROTOCOLS
+
+
+PROTOCOL_LABELS = {
+    "chat": "Chat Completions", "responses": "Responses",
+    "anthropic": "Anthropic", "genai": "Gemini",
+}
 
 
 def endpoint_label(url):
@@ -29,36 +36,48 @@ def shorten(text, face, width):
     return text[:low] + "…"
 
 
-def tool(parent, app, glyph, caption, command, *, selected=False):
+def tool(parent, app, glyph, caption, command, *, selected=False, fallback=None):
     """图标按钮可通过 Tab 和空格操作。缺少图标字体时直接显示文字。"""
     art = icon(app.root, glyph, CONTROL, app.px(16))
-    button = ttk.Button(parent, image=art, text=caption, compound="image" if art else "text",
+    button = ttk.Button(parent, image=art, text=caption if art else fallback or caption,
+                        compound="image" if art else "text",
                         cursor="hand2", command=command,
                         style="Selected.Tool.TButton" if selected else "Tool.TButton")
-    if not art:
-        return button
+    if art:
+        tooltip(button, app, lambda: caption)
+    return button
+
+
+def tooltip(widget, app, get_text):
+    """仅在指针停留且文字有内容时展示提示。"""
     timer = tip = None
 
     def show():
         nonlocal timer, tip
         timer = None
-        if not button.winfo_viewable():
+        if not widget.winfo_viewable():
             return
-        tip = tk.Toplevel(button, takefocus=False)
+        text = get_text()
+        if not text:
+            return
+        tip = tk.Toplevel(widget, takefocus=False)
         tip.withdraw()
         tip.overrideredirect(True)
-        tk.Label(tip, text=caption, bg=INK, fg=WHITE, font=(FONT, 9),
+        tk.Label(tip, text=text, bg=INK, fg=WHITE, font=(FONT, 9), wraplength=app.px(440),
                  padx=app.px(9), pady=app.px(4)).pack()
         tip.update_idletasks()
-        x = button.winfo_rootx() + (button.winfo_width() - tip.winfo_reqwidth()) // 2
-        y = button.winfo_rooty() + button.winfo_height() + app.px(3)
+        x = widget.winfo_rootx() + (widget.winfo_width() - tip.winfo_reqwidth()) // 2
+        y = widget.winfo_rooty() + widget.winfo_height() + app.px(3)
+        x = max(app.root.winfo_rootx(), min(x, app.root.winfo_rootx() + app.root.winfo_width() - tip.winfo_reqwidth()))
+        if y + tip.winfo_reqheight() > app.root.winfo_rooty() + app.root.winfo_height():
+            y = widget.winfo_rooty() - tip.winfo_reqheight() - app.px(3)
         tip.geometry(f"+{x}+{y}")
         tip.deiconify()
 
     def hide(_):
         nonlocal timer, tip
         if timer:
-            button.after_cancel(timer)
+            widget.after_cancel(timer)
             timer = None
         if tip:
             tip.destroy()
@@ -67,12 +86,11 @@ def tool(parent, app, glyph, caption, command, *, selected=False):
     def hover(event):
         nonlocal timer
         hide(event)
-        timer = button.after(500, show)
+        timer = widget.after(500, show)
 
-    button.bind("<Enter>", hover)
+    widget.bind("<Enter>", hover)
     for sequence in ("<Leave>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
-        button.bind(sequence, hide)
-    return button
+        widget.bind(sequence, hide)
 
 
 def popup(menu, anchor):
@@ -84,9 +102,13 @@ class ProviderList(tk.Frame):
         super().__init__(parent, bg=WHITE)
         self.app = app
         self.query = tk.StringVar(self)
+        self.protocol = tk.StringVar(self)
+        self.count = tk.StringVar(self)
         self.query.trace_add("write", self._filter)
+        self.protocol.trace_add("write", self._filter)
         self.names = font.Font(root=app.root, family=FONT, size=11, weight="bold")
         self.normal = font.Font(root=app.root, family=FONT, size=10)
+        self.small = font.Font(root=app.root, family=FONT, size=9)
         self.rows = {}
         self.signature = None
         self.bar = ttk.Scrollbar(self)
@@ -99,10 +121,14 @@ class ProviderList(tk.Frame):
         self.inner.bind("<Configure>", self._resize)
         canvas.bind("<Configure>", self._resize)
         self.empty = tk.Frame(self, bg=WHITE)
-        self.empty_title = tk.Label(self.empty, font=(FONT, 14, "bold"), bg=WHITE, fg=INK)
+        self.empty_icon = tk.Label(self.empty, bg=WHITE, bd=0)
+        self.empty_icon.pack(pady=(0, app.px(12)))
+        self.empty_title = tk.Label(self.empty, font=(FONT, 13, "bold"), bg=WHITE, fg=INK)
         self.empty_title.pack()
-        self.empty_action = ttk.Button(self.empty, style="Soft.TButton")
-        self.empty_action.pack(pady=(app.px(14), 0))
+        self.empty_detail = tk.Label(self.empty, font=(FONT, 10), bg=WHITE, fg=MUTED)
+        self.empty_detail.pack(pady=(app.px(5), 0))
+        self.empty_action = ttk.Button(self.empty, style="Soft.TButton", cursor="hand2")
+        self.empty_action.pack(pady=(app.px(16), 0))
         app.root.bind("<MouseWheel>", self._wheel, add=True)
         app.root.bind("<FocusIn>", self._reveal, add=True)
 
@@ -140,11 +166,18 @@ class ProviderList(tk.Frame):
         self.canvas.yview_moveto(0)
         self.refresh()
 
+    def clear_filters(self):
+        if self.query.get():
+            self.query.set("")
+        if self.protocol.get():
+            self.protocol.set("")
+
     def refresh(self):
         config = self.app.config
         query = self.query.get().strip().casefold()
+        selected = self.protocol.get()
         entries = [(i, p.name, endpoint_label(p.url), p.model, p.protocol) for i, p in enumerate(config.providers)]
-        signature = (entries, config.active, query)
+        signature = (entries, config.active, query, selected)
         if self.signature == signature:
             return
         self.signature = signature
@@ -152,27 +185,36 @@ class ProviderList(tk.Frame):
             row.destroy()
         self.rows.clear()
         for index, name, url, model, protocol in entries:
+            if selected and protocol != selected:
+                continue
             if query and query not in " ".join((name, url, model, PROTOCOLS[protocol])).casefold():
                 continue
-            self.rows[index] = self._row(index, name, url, model, index == config.active)
+            self.rows[index] = self._row(index, name, url, model, protocol, index == config.active)
+        self.count.set(str(len(self.rows)))
         if self.rows:
             self.empty.place_forget()
         else:
             self.bar.pack_forget()
-            self.empty_title.configure(text="没有匹配的服务商" if query else "还没有服务商")
-            self.empty_action.configure(text="清除搜索" if query else "添加第一家服务商",
-                                        command=self.app.close_search if query else self.app.new)
-            self.empty.place(relx=0.5, rely=0.43, anchor="center")
+            filtered = bool(entries)
+            self.empty_icon.configure(image=icon(self.app.root, "\ue721" if filtered else "\ue968",
+                                                 ACCENT, self.app.px(34)))
+            self.empty_title.configure(text="没有匹配的服务商" if filtered else "添加第一家服务商")
+            self.empty_detail.configure(text="试试其他协议或搜索词。" if filtered else
+                                        "填入接口地址、密钥和模型名后，就可以接入 OCS。")
+            self.empty_action.configure(text="清除筛选" if filtered else "添加服务商",
+                                        command=self.clear_filters if filtered else self.app.new)
+            self.empty.place(relx=0.5, rely=0.46, anchor="center")
 
-    def _row(self, index, name, url, model, active):
+    def _row(self, index, name, url, model, protocol, active):
         app, px = self.app, self.app.px
         bg = SELECTED if active else WHITE
-        row = outline(self.inner, px, fill=bg, edge=BLUE if active else "#dfe3eb", radius=11,
-                      padx=px(15), pady=px(10))
-        row.pack(fill="x", pady=(0, px(9)))
-        badge = outline(row, px, fill=bg, radius=8, width=px(36), height=px(36))
-        badge.pack(side="left", padx=(px(8), px(13)))
-        monogram = tk.Label(badge, text=name.strip()[:1].upper(), font=(FONT, 11, "bold"), bg=bg, fg=CONTROL)
+        row = outline(self.inner, px, fill=bg, edge=BLUE if active else LINE, radius=11,
+                      padx=px(14), pady=px(12))
+        row.pack(fill="x", pady=(0, px(10)))
+        badge = outline(row, px, radius=10, width=px(39), height=px(39))
+        badge.pack(side="left", padx=(px(2), px(13)))
+        monogram = tk.Label(badge, image=protocol_icon(app.root, protocol, px(23)),
+                            text=name.strip()[:1].upper(), font=(FONT, 11, "bold"), bg=WHITE, fg=CONTROL, bd=0)
         monogram.place(relx=.5, rely=.5, anchor="center")
         edit = lambda: app.edit_provider(index)
         activate = lambda: app.activate(index)
@@ -184,37 +226,53 @@ class ProviderList(tk.Frame):
         menu.add_command(label="编辑服务商", command=edit)
         menu.add_separator()
         menu.add_command(label="删除服务商…", command=lambda: app.delete(index))
-        more = tool(row, app, "\ue712", "更多操作", lambda: popup(menu, more), selected=active)
+        more = tool(row, app, "\ue712", "更多操作", lambda: popup(menu, more), selected=active, fallback="更多")
         more.pack(side="right")
-        for glyph, title, action in (("\ue70f", "编辑服务商", edit), ("\ue756", "测试连接", test)):
-            tool(row, app, glyph, title, action, selected=active).pack(side="right", padx=(0, px(6)))
-        if active:
-            tk.Label(row, text="使用中", bg=bg, fg=INK, font=(FONT, 10)).pack(side="right", padx=(0, px(13)))
-            tk.Label(row, text="●", bg=bg, fg=BLUE, font=(FONT, 9)).pack(side="right", padx=(0, px(3)))
+        tool(row, app, "\ue70f", "编辑服务商", edit, selected=active).pack(side="right", padx=(0, px(4)))
+        tool(row, app, "\ue774", "测试连接", test, selected=active, fallback="测试").pack(side="right", padx=(0, px(4)))
+        if not active:
+            tool(row, app, "\ue768", "启用此服务商", activate).pack(side="right", padx=(0, px(4)))
         else:
-            tool(row, app, "\ue768", "启用此服务商", activate).pack(side="right", padx=(0, px(6)))
+            tk.Frame(row, bg=bg, width=px(34), height=1).pack(side="right")
 
         info = tk.Frame(row, bg=bg)
         info.pack(side="left", fill="x", expand=True, pady=px(1))
-        heading = tk.Frame(info, bg=bg)
+        details = tk.Frame(info, bg=bg)
+        details.pack(side="right", padx=(px(12), px(18)))
+        model_label = tk.Label(details, bg=bg, fg=CONTROL, font=self.normal, bd=0, padx=0, pady=0)
+        model_label.pack(anchor="e")
+        api = tk.Label(details, text=PROTOCOL_LABELS[protocol], bg=bg, fg=MUTED,
+                       font=self.small, bd=0, padx=0, pady=0)
+        api.pack(anchor="e", pady=(px(4), 0))
+        identity = tk.Frame(info, bg=bg)
+        identity.pack(fill="x", expand=True)
+        heading = tk.Frame(identity, bg=bg)
         heading.pack(fill="x")
         title = tk.Label(heading, text=name, font=self.names, bg=bg, fg=INK, bd=0, padx=0, pady=0)
         title.pack(side="left")
-        if model:
-            chip = outline(heading, px, fill=bg, edge="#cfd7e2", radius=8, padx=px(7))
-            chip.pack(side="left", padx=px(9))
-            tk.Label(chip, text=shorten(model, self.normal, px(178)), bg=bg, fg=MUTED,
-                     font=(FONT, 9), bd=0, padx=0, pady=0).pack()
-        site = tk.Label(info, text=url, bg=bg, fg="#51647d", anchor="w", font=self.normal, bd=0, padx=0, pady=0)
-        site.pack(fill="x", pady=(px(3), 0))
+        marker = None
+        if active:
+            marker = tk.Label(heading, text="使用中", bg=bg, fg=ACCENT, font=(FONT, 9, "bold"),
+                              image=icon(app.root, "\ue73e", ACCENT, px(12), px(4)), compound="left", bd=0)
+            marker.pack(side="left", padx=(px(10), 0))
+        site = tk.Label(identity, text=url, bg=bg, fg=MUTED, anchor="w", font=self.small, bd=0, padx=0, pady=0)
+        site.pack(fill="x", pady=(px(4), 0))
 
         def fit(event):
-            space = event.width - (chip.winfo_reqwidth() + px(23) if model else 0)
-            title.configure(text=shorten(name, self.names, max(px(50), space)))
-            site.configure(text=shorten(url, self.normal, event.width))
+            space = event.width - (marker.winfo_reqwidth() + px(12) if marker else 0)
+            title.configure(text=shorten(name, self.names, max(0, space)))
+            site.configure(text=shorten(url, self.small, event.width))
 
-        info.bind("<Configure>", fit)
-        for target in (row, badge, monogram, info, heading, site, title):
+        def fit_model(event):
+            model_label.configure(text=shorten(model or "跟随请求", self.normal, min(px(225), event.width // 3)))
+
+        info.bind("<Configure>", fit_model)
+        identity.bind("<Configure>", fit)
+        for target, full in ((title, name), (site, url), (model_label, model)):
+            tooltip(target, app, lambda w=target, s=full: s if w["text"] != s else "")
+        for target in (row, badge, monogram, info, identity, heading, site, title, details, api, model_label, marker):
+            if target is None:
+                continue
             target.bind("<Double-Button-1>", lambda _: activate())
             target.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
         return row

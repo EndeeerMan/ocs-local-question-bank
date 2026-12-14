@@ -87,6 +87,34 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(reply["incomplete_details"]["reason"], "max_output_tokens")
         self.assertEqual(reply["status"], "incomplete")
 
+    def test_usage_aliases_and_reported_total_are_not_added_twice(self):
+        data = {"choices": [{"message": {"content": "A"}}],
+                "usage": {"prompt_tokens": 12, "input_tokens": 12, "completion_tokens": 7,
+                          "output_tokens": 7, "total_tokens": 20}}
+        self.assertEqual(convert_response(data, "responses", "chat", "m")["usage"],
+                         {"input_tokens": 12, "output_tokens": 7, "total_tokens": 20})
+        data = {"output_text": "A", "usage": {"input_tokens": 0, "prompt_tokens": 1, "output_tokens": 5}}
+        self.assertEqual(convert_response(data, "chat", "responses", "m")["usage"],
+                         {"prompt_tokens": 0, "completion_tokens": 5, "total_tokens": 5})
+
+    def test_usage_includes_tool_inputs_and_cache_creation_once(self):
+        gemini = {"candidates": [{"content": {"parts": [{"text": "A"}]}}],
+                  "usageMetadata": {"promptTokenCount": 90, "toolUsePromptTokenCount": 3,
+                                    "candidatesTokenCount": 5, "thoughtsTokenCount": 4, "totalTokenCount": 102}}
+        self.assertEqual(convert_response(gemini, "chat", "genai", "m")["usage"],
+                         {"prompt_tokens": 93, "completion_tokens": 9, "total_tokens": 102})
+        anthropic = {"content": [{"type": "text", "text": "A"}],
+                     "usage": {"input_tokens": 7, "cache_read_input_tokens": 10, "output_tokens": 8,
+                               "cache_creation": {"ephemeral_1h_input_tokens": 3, "ephemeral_5m_input_tokens": 9}}}
+        self.assertEqual(convert_response(anthropic, "responses", "anthropic", "m")["usage"],
+                         {"input_tokens": 29, "output_tokens": 8, "total_tokens": 37})
+
+    def test_unknown_usage_is_not_reported_as_zero(self):
+        data = {"output_text": "A", "usage": {"input_tokens": -1, "output_tokens": True}}
+        self.assertNotIn("usage", convert_response(data, "chat", "responses", "m"))
+        data["usage"] = {"total_tokens": 21}
+        self.assertEqual(convert_response(data, "chat", "responses", "m")["usage"], {"total_tokens": 21})
+
     def test_thoughts_and_multiple_blocks(self):
         anthropic = {"content": [{"type": "thinking", "thinking": "hidden"},
                                  {"type": "text", "text": "A"}, {"type": "text", "text": "B"}]}

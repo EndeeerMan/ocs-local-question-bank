@@ -10,15 +10,15 @@ from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
 
 from app_info import APP_NAME
-from campus_ui import (ACCENT, BLUE, DANGER, FIELD, FONT, INK, LINE, MUTED, SUCCESS, WHITE,
-                       ResizeHost, configure, icon, outline)
+from campus_ui import (ACCENT, CONTROL, DANGER, FIELD, FONT, INK, LINE, MUTED, PANEL, WHITE,
+                       ResizeHost, app_icon, card, configure, icon, outline, protocol_icon)
 from log_window import LogWindow
 from log_session import LogSession
 from model_catalog import list_models
 from model_params import fields_for, parse_params
 from ocs_template import build_template
 from ocs_request import DEFAULT_PROMPT, default_body, make_request, validate_template
-from provider_list import ProviderList, popup, shorten, tool
+from provider_list import PROTOCOL_LABELS, ProviderList, popup, shorten, tool, tooltip
 from proxy import Proxy, ProxyError, check_provider, local_url, network_tip
 from question_report import clean_message
 from settings import AUTH, BASES, HOME, PROTOCOLS, Provider, Settings, check_headers, save
@@ -46,6 +46,11 @@ class App:
         self.root, self.config = root, config
         root.title(APP_NAME)
         self.scale = max(1, root.winfo_fpixels("1i") / 96)
+        # 在小屏高缩放下为设置表单和标题栏留出空间。只调整本程序的 Tk 字体和间距。
+        limit = max(1, min(root.winfo_screenwidth() / 854, root.winfo_screenheight() / 512))
+        if self.scale > limit:
+            self.scale = limit
+            root.tk.call("tk", "scaling", self.scale * 96 / 72)
         self.px = lambda n: round(n * self.scale)
         configure(root, self.px)
         self.events = queue.Queue()
@@ -67,10 +72,13 @@ class App:
         self.page.master.configure(bg=WHITE)
         self.page.configure(bg=WHITE)
         root.configure(bg=WHITE)
-        self.page.columnconfigure(0, weight=1)
+        self.page.columnconfigure(1, weight=1)
         self.page.rowconfigure(1, weight=1)
-        self.compact = False
+        self.compact = self.narrow = False
+        self.stacked = False
         self.page.bind("<Configure>", self._layout)
+        self.cards = ProviderList(self.page, self)
+        self._sidebar()
         self._top()
         self._body()
         self._bottom()
@@ -85,54 +93,106 @@ class App:
         root.update_idletasks()
         available_w = root.winfo_screenwidth() - self.px(24)
         available_h = root.winfo_screenheight() - self.px(90)
-        root.minsize(min(self.px(830), available_w), min(self.px(490), available_h))
+        root.minsize(min(self.px(720), available_w), min(self.px(490), available_h))
         root.geometry(f"{min(self.px(1060), available_w)}x{min(self.px(660), available_h)}")
 
     def _layout(self, event):
-        compact = event.height < self.px(655)
+        px = self.px
+        narrow = event.width < px(820) or event.height < px(390)
+        if self.narrow != narrow:
+            self.narrow = narrow
+            self._list_heading()
+            if narrow:
+                self.sidebar.grid_remove()
+                self.nav_menu.pack(side="left", before=self.list_title, padx=(0, px(8)))
+            else:
+                self.nav_menu.pack_forget()
+                if not self.editing:
+                    self.sidebar.grid()
+        stacked = event.width - (0 if narrow else px(196)) < px(760)
+        if self.stacked != stacked:
+            self.stacked = stacked
+            self._place_toggle()
+        compact = event.height < px(655)
         if compact == self.compact:
             return
         self.compact = compact
-        px = self.px
-        self.toolbar.configure(pady=px(7 if compact else 11))
-        self.cards.configure(pady=px(12 if compact else 34))
-        self.connection_row.configure(pady=px(6 if compact else 12))
-        self.footer.grid_configure(pady=(0, px(2 if compact else 6)))
+        self.toolbar.configure(pady=px(8 if compact else 14))
+        self.cards.configure(pady=px(12 if compact else 20))
+        self.connection_row.configure(pady=px(6 if compact else 11))
+        self.footer.grid_configure(pady=(0, px(6 if compact else 12)))
+        self.brand.configure(pady=px(10 if compact else 17))
+        self.group.configure(pady=px(2 if compact else 9))
+        self.form_card.pack_configure(pady=px(9 if compact else 18))
+        self._place_summary()
 
-    def _icon(self, glyph, color=ACCENT, size=16):
-        return icon(self.root, glyph, color, self.px(size))
+    def _icon(self, glyph, color=ACCENT, size=16, gap=0):
+        return icon(self.root, glyph, color, self.px(size), self.px(gap))
+
+    def _list_heading(self, *_):
+        selected = self.cards.protocol.get()
+        self.list_title.config(text=PROTOCOL_LABELS[selected] if self.narrow and selected else "服务商")
+
+    def _sidebar(self):
+        px = self.px
+        self.sidebar = rail = tk.Frame(self.page, bg=PANEL, width=px(196))
+        rail.grid(row=0, column=0, rowspan=4, sticky="ns")
+        rail.pack_propagate(False)
+        tk.Frame(rail, bg=LINE, width=1).pack(side="right", fill="y")
+        self.brand = brand = tk.Frame(rail, bg=PANEL, padx=px(18), pady=px(17))
+        brand.pack(fill="x")
+        logo = app_icon(self.root, px(30))
+        if logo:
+            label(brand, image=logo).pack(side="left", padx=(0, px(9)))
+        label(brand, APP_NAME, size=12, bold=True).pack(side="left")
+        self.group = group = tk.Frame(rail, bg=PANEL, padx=px(10), pady=px(9))
+        group.pack(fill="x")
+        label(group, "接口协议", size=9, color=MUTED).pack(anchor="w", padx=px(12), pady=(0, px(6)))
+        # 显示器可用空间不足时，把侧栏的同一组操作放到标题菜单。
+        self.compact_menu = menu = tk.Menu(self.page, tearoff=False)
+        for key, title in (("", "全部服务商"), *PROTOCOL_LABELS.items()):
+            art = (protocol_icon(self.root, key, px(17), px(9)) if key else
+                   self._icon("\ue80a", CONTROL, 17, 9))
+            ttk.Radiobutton(group, text=title, image=art, compound="left", style="Nav.TRadiobutton",
+                            value=key, variable=self.cards.protocol, cursor="hand2").pack(fill="x", pady=px(1))
+            menu.add_radiobutton(label=title, value=key, variable=self.cards.protocol)
+
+        links = tk.Frame(rail, bg=PANEL, padx=px(10), pady=px(10))
+        links.pack(side="bottom", fill="x")
+        menu.add_separator()
+
+        def link(text, action, glyph):
+            entry = button(links, text, action, "Nav.TButton", self._icon(glyph, CONTROL, 17, 9))
+            entry.pack(fill="x")
+            menu.add_command(label=text, command=action)
+            return entry
+
+        self.stats_btn = link("用量统计", self.show_usage, "\ue9d2")
+        link("查看日志", self.logs, "\ue8a5")
+        tk.Frame(links, bg=LINE, height=1).pack(fill="x", padx=px(9), pady=px(7))
+        link("本地设置", self.local_settings, "\ue713")
 
     def _top(self):
         px = self.px
         self.header = head = tk.Frame(self.page, bg=WHITE)
-        head.grid(row=0, column=0, sticky="ew")
-        self.toolbar = bar = tk.Frame(head, bg=WHITE, padx=px(22), pady=px(11))
+        head.grid(row=0, column=1, sticky="ew")
+        self.toolbar = bar = tk.Frame(head, bg=WHITE, padx=px(22), pady=px(14))
         bar.pack(fill="x")
         line(head)
         self.home_bar = home = tk.Frame(bar, bg=WHITE)
         home.pack(fill="x")
-        label(home, image=self._icon("\ue8b9", INK, 23)).pack(side="left")
-        label(home, APP_NAME, size=14, bold=True).pack(side="left", padx=(px(10), px(19)))
-        self.pill = pill = outline(home, px, radius=14, padx=px(12), pady=px(5))
-        self.dot = label(pill, "●", color=BLUE, size=9)
-        self.dot.pack(side="left", padx=(0, px(9)))
-        self.current_name = label(pill)
-        self.current_name.pack(side="left")
-        menu = tk.Menu(home, tearoff=False)
-        menu.add_command(label="本地设置", command=self.local_settings)
-        menu.add_command(label="用量统计", command=self.show_usage)
-        menu.add_command(label="查看日志", command=self.logs)
-        self.more = tool(home, self, "\ue712", "更多设置", lambda: popup(menu, self.more))
-        self.more.pack(side="right")
-        self.add_btn = button(home, "添加服务商", self.new, "Add.TButton", self._icon("\ue710", WHITE, 15))
-        self.add_btn.pack(side="right", padx=px(10))
-        self.search_btn = tool(home, self, "\ue721", "搜索服务商  Ctrl+F", self.open_search)
-        self.search_btn.pack(side="right")
-        self.stats_btn = button(home, "用量统计", self.show_usage, "Tool.TButton", self._icon("\ue9d2", INK))
-        self.stats_btn.pack(side="right", padx=(0, px(9)))
-        pill.pack(side="left")
+        self.nav_menu = tool(home, self, "\ue700", "导航菜单", lambda: popup(self.compact_menu, self.nav_menu))
+        self.list_title = label(home, "服务商", size=14, bold=True)
+        self.list_title.pack(side="left")
+        self.cards.protocol.trace_add("write", self._list_heading)
+        count = outline(home, px, radius=8, fill=PANEL, edge=PANEL, padx=px(7))
+        count.pack(side="left", padx=px(9))
+        label(count, textvariable=self.cards.count, size=9, color=CONTROL, bold=True).pack()
+        self.add_btn = button(home, "添加服务商", self.new, "Add.TButton", self._icon("\ue710", WHITE, 14, 5))
+        self.add_btn.pack(side="right")
+        self._search_bar(home)
         self.options = tk.Frame(bar, bg=WHITE)
-        button(self.options, "返回列表", self.back, "Tool.TButton", self._icon("\ue72b", INK)).pack(side="left")
+        tool(self.options, self, "\ue72b", "返回列表", self.back).pack(side="left")
         self.heading = label(self.options, size=13, bold=True)
         self.heading.pack(side="left", padx=px(14))
         self.advanced = button(self.options, "附加请求头", self.edit_headers)
@@ -141,75 +201,119 @@ class App:
         self.params_btn = button(self.options, "模型设置", self.edit_model)
         self.params_btn.pack(side="right")
 
+    def _search_bar(self, parent):
+        px = self.px
+        self.search = entry = ttk.Entry(parent, textvariable=self.cards.query, width=23, style="Search.TEntry")
+        entry.pack(side="right", padx=px(12))
+        art = self._icon("\ue721", MUTED, 14)
+        if art:
+            lens = tk.Label(entry, image=art, bg=FIELD, bd=0)
+            lens.place(x=px(11), rely=.5, anchor="w")
+            lens.bind("<Button-1>", lambda _: self.open_search())
+        hint = tk.Label(entry, text="搜索名称、模型或地址     Ctrl+F", font=(FONT, 9), fg=MUTED, bg=FIELD, bd=0)
+        hint.bind("<Button-1>", lambda _: self.open_search())
+        clear = tool(entry, self, "\ue711", "清除搜索", self.close_search, fallback="×")
+
+        def sync(*_):
+            if self.cards.query.get():
+                hint.place_forget()
+                clear.place(relx=1, x=-px(3), rely=.5, anchor="e")
+            else:
+                clear.place_forget()
+                if self.root.focus_get() is entry:
+                    hint.place_forget()
+                else:
+                    hint.place(x=px(32 if art else 10), rely=.5, anchor="w")
+
+        self.cards.query.trace_add("write", sync)
+        entry.bind("<FocusIn>", sync)
+        entry.bind("<FocusOut>", sync)
+        sync()
+
     def _bottom(self):
         px = self.px
         self.connect = tk.Frame(self.page, bg=WHITE)
-        self.connect.grid(row=2, column=0, sticky="ew")
+        self.connect.grid(row=2, column=1, sticky="ew")
         line(self.connect)
-        self.connection_row = addr = tk.Frame(self.connect, bg=WHITE, padx=px(22), pady=px(12))
+        self.connection_row = block = tk.Frame(self.connect, bg=WHITE, padx=px(22), pady=px(11))
+        block.pack(fill="x")
+        self.summary = summary = tk.Frame(block, bg=WHITE)
+        summary.pack(fill="x", pady=(0, px(8)))
+        label(summary, "OCS 接入", size=11, bold=True, image=self._icon("\ue71b", ACCENT, 17, 7),
+              compound="left").pack(side="left")
+        self.status = ttk.Label(summary)
+        self.status.pack(side="left", padx=px(10))
+        self.current_name = label(summary, size=9, color=MUTED)
+        self.current_name.pack(side="left")
+        self.address_row = addr = tk.Frame(block, bg=WHITE)
         addr.pack(fill="x")
-        label(addr, image=self._icon("\ue71b", ACCENT, 18)).pack(side="left", padx=(0, px(8)))
-        label(addr, "OCS 接入", size=11, bold=True).pack(side="left")
         self.ocs_label = ttk.Label(addr, text="预览", style="Preview.TLabel")
-        self.toggle_btn = button(addr, "启动服务", self.toggle, "Main.TButton")
-        self.toggle_btn.pack(side="right", padx=(px(10), 0))
-        self.copy_config = button(addr, "复制题库配置", self.copy_ocs, "Soft.TButton", self._icon("\ue8c8"))
+        self.toggle_btn = button(block, "启动服务", self.toggle, "Main.TButton")
+        self.copy_config = button(addr, "复制题库配置", self.copy_ocs, "Soft.TButton", self._icon("\ue8c8", gap=5))
         self.copy_config.pack(side="right")
         self.copy_address = button(addr, "复制地址", self.copy_native)
         self.copy_address.pack(side="right", padx=px(8))
         self.address = tk.StringVar()
-        self.address_entry = ttk.Entry(addr, textvariable=self.address, state="readonly",
+        self.address_entry = ttk.Entry(addr, textvariable=self.address, state="readonly", style="Address.TEntry",
                                        width=1, font=("Consolas", 10))
-        self.address_entry.pack(side="left", fill="x", expand=True, padx=(px(14), 0))
+        self.address_entry.pack(side="left", fill="x", expand=True)
+        tooltip(self.address_entry, self, lambda: self.address.get() if self.address_entry.xview() != (0, 1) else "")
         self.footer = row = tk.Frame(self.page, bg=WHITE)
-        row.grid(row=3, column=0, sticky="ew", padx=px(23), pady=(0, px(6)))
-        self.status = label(row, size=9, bold=True)
-        self.status.pack(side="left")
+        row.grid(row=3, column=1, sticky="ew", padx=px(23), pady=(0, px(12)))
         self.last = label(row, size=9, color=MUTED, width=1)
-        self.last.pack(side="left", fill="x", expand=True, padx=px(14))
-        button(row, "查看日志", self.logs, "Tool.TButton", self._icon("\ue8a5", INK)).pack(side="right")
+        self.last.pack(side="left", fill="x", expand=True)
+
+    def _place_toggle(self):
+        # 窄窗把启动按钮移到状态行，为下方地址保留整行宽度。
+        self.toggle_btn.pack_forget()
+        if not self.editing:
+            if self.stacked:
+                self.toggle_btn.pack(in_=self.summary, side="right")
+            else:
+                self.toggle_btn.pack(in_=self.address_row, side="right", before=self.copy_config,
+                                     padx=(self.px(10), 0))
+
+    def _place_summary(self):
+        if self.editing and self.compact:
+            self.summary.pack_forget()
+        elif not self.summary.winfo_manager():
+            self.summary.pack(fill="x", before=self.address_row, pady=(0, self.px(8)))
 
     def _body(self):
         px = self.px
-        self.cards = ProviderList(self.page, self)
-        self.cards.configure(pady=px(34))
-        self.cards.grid(row=1, column=0, sticky="nsew", padx=px(22))
-        self.search_box = tk.Frame(self.home_bar, bg=WHITE)
-        self.search = ttk.Entry(self.search_box, textvariable=self.cards.query, width=18)
-        self.search.pack(side="left")
-        tool(self.search_box, self, "\ue711", "关闭搜索", self.close_search).pack(side="left")
-        self.editor = editor = tk.Frame(self.page, bg=WHITE, padx=px(28))
-        actions = tk.Frame(editor, bg=WHITE)
-        actions.pack(side="bottom", fill="x", pady=px(10))
-        self.test_btn = button(actions, "测试连接", self.test, "Soft.TButton", self._icon("\ue774"))
+        self.cards.configure(pady=px(20))
+        self.cards.grid(row=1, column=1, sticky="nsew", padx=px(22))
+        self.editor = editor = tk.Frame(self.page, bg=PANEL, padx=px(22))
+        self.form_card = box = card(editor, px, padx=20, pady=13)
+        box.pack(fill="both", expand=True, pady=px(18))
+        actions = tk.Frame(box, bg=WHITE)
+        actions.pack(side="bottom", fill="x", pady=(px(12), 0))
+        self.test_btn = button(actions, "测试连接", self.test, "Soft.TButton", self._icon("\ue774", gap=5))
         self.test_btn.pack(side="left")
         self.primary = button(actions, "保存并启动", lambda: self.commit(True), "Main.TButton")
         self.primary.pack(side="right")
         button(actions, "仅保存", lambda: self.commit(False)).pack(side="right", padx=px(9))
-        self._form_area(editor)
+        self._form_area(box)
 
     def open_search(self):
         if self.editing:
             return
-        self.pill.pack_forget()
-        self.search_box.pack(side="left")
         self.search.focus_set()
         self.search.selection_range(0, "end")
 
     def close_search(self):
-        self.search_box.pack_forget()
         self.cards.query.set("")
-        self.pill.pack(side="left")
         self.root.focus_set()
 
     def edit_provider(self, index):
         if self.editing and not self._discard():
             return
         self.editing = True
+        self.sidebar.grid_remove()
         self.cards.grid_remove()
         self.home_bar.pack_forget()
         self.options.pack(fill="x")
-        self.editor.grid(row=1, column=0, sticky="nsew")
+        self.editor.grid(row=1, column=1, sticky="nsew")
         self._select(index)
         self.viewport.yview_moveto(0)
         self.name_entry.focus_set()
@@ -218,6 +322,8 @@ class App:
     def _home(self):
         self.editing = False
         self.editor.grid_remove()
+        if not self.narrow:
+            self.sidebar.grid()
         self.options.pack_forget()
         self.home_bar.pack(fill="x")
         self.cards.grid()
@@ -354,7 +460,7 @@ class App:
         if self.ocs_active or not self.editing:
             self.ocs_label.pack_forget()
         elif not self.ocs_label.winfo_manager():
-            self.ocs_label.pack(side="left", before=self.address_entry, padx=(self.px(8), 0))
+            self.ocs_label.pack(side="left", before=self.address_entry, padx=(0, self.px(8)))
         try:
             self.address.set(local_url(self.config.port, p.protocol, p.model))
         except ValueError:
@@ -387,7 +493,11 @@ class App:
         if index != self.index:
             self.viewport.yview_moveto(0)
         self.index = index
-        p = Provider() if index is None else self.config.providers[index]
+        if index is None:
+            protocol = self.cards.protocol.get() or "chat"
+            p = Provider(protocol=protocol, url=BASES[protocol])
+        else:
+            p = self.config.providers[index]
         self.original = p
         self.header_data = p.headers
         self.ocs_prompt, self.ocs_bodies = p.ocs_prompt, p.ocs_bodies
@@ -402,19 +512,17 @@ class App:
         running = self.proxy.server is not None
         has = bool(self.config.providers)
         px = self.px
-        self.status.config(text="●  运行中" if running else "●  已停止", fg=SUCCESS if running else MUTED)
-        name = self.config.current.name if has else "未选择服务商"
-        self.dot.config(fg=BLUE if has else MUTED)
-        self.current_name.config(text=shorten(name, self.cards.normal, px(161)))
+        self.status.config(text="●  运行中" if running else "●  已停止",
+                           style="Live.TLabel" if running else "Idle.TLabel")
+        name = "当前服务商  " + self.config.current.name if has else "未选择服务商"
+        self.current_name.config(text=shorten(name, self.cards.small, px(275)))
         self.toggle_btn.config(text="停止服务" if running else "启动服务",
                                style="Delete.TButton" if running else "Main.TButton",
-                               image=self._icon("\ue71a", DANGER, 13) if running else
-                               self._icon("\ue768", WHITE if has else MUTED, 14),
+                               image=self._icon("\ue71a", DANGER, 13, 5) if running else
+                               self._icon("\ue768", WHITE if has else MUTED, 14, 5),
                                state="normal" if has else "disabled")
-        if self.editing:
-            self.toggle_btn.pack_forget()
-        elif not self.toggle_btn.winfo_manager():
-            self.toggle_btn.pack(side="right", before=self.copy_config, padx=(px(10), 0))
+        self._place_summary()
+        self._place_toggle()
         self.primary.config(text="保存并启用" if running else "保存并启动")
         self._ocs_address()
         self.heading.config(text="添加服务商" if self.index is None else "编辑服务商")
@@ -455,11 +563,11 @@ class App:
     def _error(self, error):
         messagebox.showerror(APP_NAME, str(error), parent=self.root)
 
-    def _save(self, config, *, start=False):
+    def _save(self, config, *, start=False, stop=False):
         running = bool(self.proxy.server)
         try:
             config.validate()
-            if config.providers and (running or start):
+            if config.providers and not stop and (running or start):
                 self.proxy.apply(config)
             save(config)
         except (ValueError, OSError) as e:
@@ -470,7 +578,7 @@ class App:
                     self.proxy.stop()
             self._error(e)
             return False
-        if not config.providers:
+        if stop or not config.providers:
             self.proxy.stop()
         self.config = config
         self.journal.configure(config)
@@ -505,7 +613,9 @@ class App:
             items[index] = p
         active = index if start else self.config.active
         if self._save(replace(self.config, providers=items, active=active), start=start):
-            self.close_search()
+            self.cards.query.set("")
+            if self.cards.protocol.get() and self.cards.protocol.get() != p.protocol:
+                self.cards.protocol.set("")
             self._home()
             self.root.update_idletasks()
             self.cards.see(self.cards.rows[index])
@@ -527,12 +637,12 @@ class App:
             return
         items = self.config.providers.copy()
         del items[i]
-        if i == active:
-            self.proxy.stop()
+        # 持久化成功后才停止当前服务，不能提前切到列表中的下一家。
+        removing_active = i == active
         active = max(0, min(len(items) - 1, active - (i < active)))
-        if self._save(replace(self.config, providers=items, active=active)):
+        if self._save(replace(self.config, providers=items, active=active), stop=removing_active):
             if not items:
-                self.close_search()
+                self.cards.clear_filters()
             self._select(active if items else None)
             self.note("服务商已删除。")
         else:

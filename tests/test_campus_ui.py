@@ -18,7 +18,7 @@ from log_bundle import export_bundle
 from ocs_template import build_template
 from provider_list import endpoint_label
 from report_html import render_html
-from settings import Provider, Settings
+from settings import BASES, PROTOCOLS, Provider, Settings
 from test_log_window import example
 from ui import App
 
@@ -143,6 +143,81 @@ class CampusWindowTests(unittest.TestCase):
         self.assertEqual(len(app.cards.rows), 2)
         self.assertEqual(endpoint_label("https://api.example:600/v1?token=secret"), "https://api.example:600/v1")
         self.assertEqual(endpoint_label("https://api.example/secret/v1"), "https://api.example")
+
+    def test_sidebar_filters_do_not_activate_or_change_the_copy_target(self):
+        app = self.app
+        backup = replace(app.config.providers[1], protocol="responses", url="https://api.example/private?x=test")
+        app.config = replace(app.config, providers=[app.config.current, backup])
+        app._refresh()
+        address = app.address.get()
+        filters = {w["value"]: w for w in children(app.sidebar, ttk.Radiobutton)}
+        self.assertEqual(set(filters), {"", *PROTOCOLS})
+        for item in [*filters.values(), *children(app.sidebar, ttk.Button)]:
+            self.assertTrue(item.winfo_ismapped())
+            self.assertGreaterEqual(item.winfo_height(), item.winfo_reqheight())
+        filters["responses"].invoke()
+        self.assertEqual(list(app.cards.rows), [1])
+        self.assertEqual(app.cards.count.get(), "1")
+        app.cards.query.set("private")
+        self.root.update()
+        self.assertTrue(app.cards.empty.winfo_ismapped())
+        self.assertEqual(app.cards.count.get(), "0")
+        app.cards.empty_action.invoke()
+        self.assertEqual(list(app.cards.rows), [0, 1])
+        self.assertEqual((app.config.active, app.address.get()), (0, address))
+        self.assertIsNone(app.proxy.server)
+        self.save.assert_not_called()
+
+    def test_add_from_filter_and_save_with_a_different_protocol(self):
+        app = self.app
+        app.cards.protocol.set("genai")
+        app.add_btn.invoke()
+        self.root.update()
+        self.assertFalse(app.sidebar.winfo_ismapped())
+        self.assertEqual(app.protocol.get(), PROTOCOLS["genai"])
+        self.assertEqual(app.url.get(), BASES["genai"])
+        self.assertEqual(app.key.get(), "")
+        app.back()
+        self.assertEqual(app.cards.protocol.get(), "genai")
+        app.new()
+        app.protocol.set(PROTOCOLS["anthropic"])
+        app._protocol_changed(None)
+        app.key.set("demo")
+        app.model.set("test")
+        app.commit(False)
+        self.root.update()
+        self.assertTrue(app.sidebar.winfo_ismapped())
+        self.assertEqual(app.cards.protocol.get(), "")
+        self.assertEqual(list(app.cards.rows), [0, 1, 2])
+        self.assertEqual(app.config.providers[2].protocol, "anthropic")
+        self.assertEqual(app.config.active, 0)
+        self.save.assert_called_once()
+
+    def test_narrow_navigation_and_resize_preserve_search(self):
+        app = self.app
+        app.cards.query.set("备用")
+        for width, narrow in ((730, True), (835, False), (1020, False)):
+            self.root.geometry(f"{app.px(width)}x{app.px(490)}")
+            self.root.update()
+            self._settle(app.page.master)
+            self.assertEqual(bool(app.nav_menu.winfo_ismapped()), narrow)
+            self.assertEqual(bool(app.sidebar.winfo_ismapped()), not narrow)
+            self.assertEqual(app.list_title["text"], "服务商")
+            self.assertEqual(list(app.cards.rows), [1])
+            for item in (app.toggle_btn, app.copy_config, app.copy_address, app.search, app.add_btn):
+                self.assertTrue(item.winfo_ismapped())
+                self.assertGreaterEqual(item.winfo_width(), item.winfo_reqwidth())
+            self.assertEqual(app.address_entry.xview(), (0, 1))
+            if narrow:
+                app.compact_menu.invoke(1)
+                self.assertEqual(app.cards.protocol.get(), "chat")
+                self.assertEqual(app.list_title["text"], "Chat Completions")
+                app.edit_provider(1)
+                app.back()
+                self.root.update()
+                self.assertGreaterEqual(app.search.winfo_width(), app.search.winfo_reqwidth())
+                self.assertFalse(app.sidebar.winfo_ismapped())
+        self.save.assert_not_called()
 
     def test_save_inactive_restores_active_address_and_masks_key(self):
         app = self.app
@@ -336,3 +411,31 @@ class CampusWindowTests(unittest.TestCase):
                     self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight(), button["text"])
                     self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button["text"])
                 win.destroy()
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 桌面布局")
+class SmallScreenTests(unittest.TestCase):
+    def test_settings_remain_accessible_on_small_screen_at_200_percent(self):
+        self.addCleanup(gc.collect)
+        self.enterContext(patch.object(tk.Misc, "winfo_screenwidth", return_value=1366))
+        self.enterContext(patch.object(tk.Misc, "winfo_screenheight", return_value=768))
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-alpha", 0)
+        self.addCleanup(root.destroy)
+        root.tk.call("tk", "scaling", 192 / 72)
+        app = App(root, Settings(log_directory=self.enterContext(TemporaryDirectory())))
+        self.addCleanup(app.journal.close)
+        self.addCleanup(app.usage.close)
+        root.deiconify()
+        root.update()
+        app.local_settings()
+        win = root.grab_current()
+        win.attributes("-alpha", 0)
+        root.update()
+        save = next(item for item in children(win, ttk.Button) if item["text"] == "保存设置")
+        self.assertTrue(save.winfo_ismapped())
+        self.assertGreaterEqual(save.winfo_height(), save.winfo_reqheight())
+        self.assertLessEqual(save.winfo_y() + save.winfo_height(), win.winfo_height())
+        self.assertLessEqual(win.winfo_height(), 768 - app.px(90))
+        win.destroy()

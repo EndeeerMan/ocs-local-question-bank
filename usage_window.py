@@ -5,10 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from tkinter import messagebox, ttk
 
 from app_info import APP_NAME
-from campus_ui import DANGER, FIELD, FONT, INK, LINE, MUTED, WHITE, ResizeHost, icon, outline
+from campus_ui import (ACCENT, DANGER, FIELD, FONT, INK, LINE, MUTED, PANEL, SELECTED, SUCCESS,
+                       WHITE, ResizeHost, icon, outline)
 from usage_summary import METRICS, PERIODS, summarize
 
-TEAL = "#0693ac"
 PAGE = 100
 TABS = ("请求日志", "服务商", "模型")
 
@@ -67,7 +67,7 @@ def _load(snapshot, now, period, filters, estimate):
 
 class UsageWindow(tk.Toplevel):
     def __init__(self, app):
-        super().__init__(app.root, bg=WHITE)
+        super().__init__(app.root, bg=PANEL)
         px = self.px = app.px
         self.store, self.pricing = app.usage, app.pricing
         self.title("用量统计 · " + APP_NAME)
@@ -83,10 +83,9 @@ class UsageWindow(tk.Toplevel):
         self.metric, self.tab, self.page = 2, 0, 0
         self._styles()
         page = ResizeHost(self).content
-        page.configure(bg=WHITE)
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(2, weight=4)
-        page.rowconfigure(3, weight=6)
+        page.rowconfigure(1, weight=4)
+        page.rowconfigure(2, weight=6)
         self._header(page)
         self._overview(page)
         self._table(page)
@@ -101,51 +100,64 @@ class UsageWindow(tk.Toplevel):
             return
         self.compact = compact
         px = self.px
-        self.header.configure(pady=px(4 if compact else 9))
-        self.filters.grid_configure(pady=px(4 if compact else 9))
-        self.table_box.grid_configure(pady=px(5) if compact else (px(14), px(10)))
+        self.header.configure(pady=px(4 if compact else 11))
+        self.filters.pack_configure(pady=px(4 if compact else 10))
+        gap = px(6 if compact else 14)
+        self.overview.grid_configure(pady=(gap, 0))
+        self.table_box.grid_configure(pady=gap)
 
     def _styles(self):
         px, style = self.px, ttk.Style(self)
         style.configure("Usage.TCombobox", padding=(px(10), px(5)), font=(FONT, 9))
         style.configure("Usage.TButton", padding=(px(10), px(5)), font=(FONT, 9))
-        for kind, size in (("Metric", 17), ("Tab", 10)):
+        style.configure("Usage.Soft.TButton", padding=(px(11), px(5)), font=(FONT, 9))
+        style.configure("Usage.Delete.TButton", padding=(px(10), px(5)), font=(FONT, 9))
+        for kind, size in (("Metric", 16), ("Tab", 10)):
             key = "Usage" + kind + ".TButton"
             style.layout(key, [("Button.padding", {"sticky": "nsew", "children": [
                 ("Button.label", {"sticky": "nsew"})]})])
-            style.configure(key, anchor="w", width=0, padding=(px(14), px(5)),
+            style.configure(key, anchor="w", width=0, padding=(px(14), px(4 if kind == "Metric" else 8)),
                             font=(FONT, size, "bold"), foreground=MUTED, background=WHITE)
-            style.map(key, background=[("active", FIELD), ("focus", FIELD), ("!active", WHITE)],
-                      foreground=[("selected", INK), ("active", INK), ("!selected", MUTED)])
-        style.configure("Usage.Treeview", rowheight=px(34), borderwidth=0, background=WHITE,
+            style.map(key, background=[("focus", SELECTED), ("active", PANEL), ("!active", WHITE)],
+                      foreground=[("selected", ACCENT), ("active", INK),
+                                  ("!selected", INK if kind == "Metric" else MUTED)])
+        style.configure("Usage.Treeview", rowheight=px(32), borderwidth=0, background=WHITE,
                         fieldbackground=WHITE, bordercolor=WHITE, font=(FONT, 9))
-        style.configure("Usage.Treeview.Heading", background=FIELD, foreground="#525765",
-                        font=(FONT, 9), padding=(px(6), px(6)), borderwidth=0, relief="flat")
-        style.map("Usage.Treeview", background=[("selected", "#e9f5fa")], foreground=[("selected", INK)])
+        style.configure("Usage.Treeview.Heading", background=FIELD, foreground=MUTED,
+                        font=(FONT, 9), padding=(px(6), px(5)), borderwidth=0, relief="flat")
+        style.map("Usage.Treeview", background=[("selected", SELECTED)], foreground=[("selected", INK)])
 
     def _header(self, page):
         px = self.px
-        top = self.header = tk.Frame(page, bg=WHITE, padx=px(19), pady=px(9))
+        top = self.header = tk.Frame(page, bg=WHITE, padx=px(18), pady=px(11))
         top.grid(row=0, sticky="ew")
-        symbol = icon(self.master, "\ue9d2", INK, px(20))
-        _label(top, " 用量统计", 14, INK, True, image=symbol, compound="left").pack(side="left")
-        self.clear_btn = ttk.Button(top, text="清空统计", command=self._clear, style="Usage.TButton")
+        symbol = icon(self.master, "\ue9d2", ACCENT, px(20))
+        _label(top, "  用量统计", 14, INK, True, image=symbol, compound="left").pack(side="left")
+        self.clear_btn = ttk.Button(top, text="清空统计", command=self._clear, style="Usage.Delete.TButton")
         self.clear_btn.pack(side="right")
-        self.sync = ttk.Button(top, text="刷新", image=icon(self.master, "\ue72c", INK, px(14)),
-                               compound="left", command=self.refresh, style="Usage.TButton")
+        self.sync = ttk.Button(top, text="刷新", image=icon(self.master, "\ue72c", ACCENT, px(14)),
+                               compound="left", command=self.refresh, style="Usage.Soft.TButton")
         self.sync.pack(side="right", padx=px(8))
+        self.updated = _label(top, size=9)
+        self.updated.pack(side="right", padx=px(4))
         ttk.Button(top, text="统计说明", style="Usage.TButton", command=self._help).pack(side="left", padx=px(12))
         self.notice = _label(top, size=9, width=1)
         self.notice.pack(side="left", fill="x", expand=True)
         tk.Frame(page, height=1, bg=LINE).grid(row=0, sticky="sew")
-        bar = self.filters = tk.Frame(page, bg=WHITE)
-        bar.grid(row=1, sticky="ew", padx=px(18), pady=px(9))
+
+    def _filters(self, parent):
+        px = self.px
+        bar = self.filters = tk.Frame(parent, bg=WHITE)
+        bar.pack(fill="x", padx=px(14), pady=px(10))
         self.period = _combo(bar, [label for label, *_ in PERIODS], 11, self._range_changed)
         self.period.pack(side="left")
-        self.model = _combo(bar, ["全部模型"], 21, self._filter)
-        self.model.pack(side="right")
+        self.status = _combo(bar, ["全部状态"], 10, self._filter)
+        self.status.pack(side="right")
+        self.model = _combo(bar, ["全部模型"], 20, self._filter)
+        self.model.pack(side="right", padx=px(8))
         self.provider = _combo(bar, ["全部服务商"], 17, self._filter)
-        self.provider.pack(side="right", padx=px(8))
+        self.provider.pack(side="right")
+        tk.Frame(parent, bg=LINE, height=1).pack(fill="x")
 
     def _buttons(self, parent, names, action, large):
         px, buttons = self.px, []
@@ -154,8 +166,8 @@ class UsageWindow(tk.Toplevel):
             if large:
                 parent.columnconfigure(i, weight=1, uniform="metrics")
                 box.grid(row=0, column=i, sticky="ew")
-                title = _label(box, name, 10, cursor="hand2")
-                title.pack(fill="x", padx=px(15), pady=(px(9), 0))
+                title = _label(box, name, 9, cursor="hand2")
+                title.pack(fill="x", padx=px(14), pady=(px(8), 0))
                 title.bind("<Button-1>", lambda _, i=i: action(i))
             else:
                 box.pack(side="left", fill="both")
@@ -170,14 +182,15 @@ class UsageWindow(tk.Toplevel):
 
     def _overview(self, page):
         px = self.px
-        box = outline(page, px)
-        box.grid(row=2, sticky="nsew", padx=px(18))
+        box = self.overview = outline(page, px, edge=LINE, radius=12)
+        box.grid(row=1, sticky="nsew", padx=px(18), pady=(px(14), 0))
+        self._filters(box)
         top = tk.Frame(box, bg=WHITE)
-        top.pack(fill="x", padx=px(8), pady=(px(2), 0))
+        top.pack(fill="x", padx=px(4))
         self.metrics = self._buttons(top, METRICS, self._metric_select, True)
         tk.Frame(box, bg=LINE, height=1).pack(fill="x")
         line = tk.Frame(box, bg=WHITE)
-        line.pack(fill="x", padx=px(16), pady=(px(7), 0))
+        line.pack(fill="x", padx=px(17), pady=(px(7), 0))
         self.caption = _label(line, size=9, bold=True, color=INK)
         self.caption.pack(side="left")
         self.detail = _label(line, size=9)
@@ -191,13 +204,15 @@ class UsageWindow(tk.Toplevel):
 
     def _table(self, page):
         px = self.px
-        box = self.table_box = outline(page, px)
-        box.grid(row=3, sticky="nsew", padx=px(18), pady=(px(14), px(10)))
+        box = self.table_box = outline(page, px, edge=LINE, radius=12)
+        box.grid(row=2, sticky="nsew", padx=px(18), pady=px(14))
         tabs = tk.Frame(box, bg=WHITE)
-        tabs.pack(fill="x", padx=px(7), pady=(px(2), 0))
+        tabs.pack(fill="x", padx=px(8), pady=(px(2), 0))
         self.tabs = self._buttons(tabs, TABS, self._tab_select, False)
-        self.status = _combo(tabs, ["全部状态"], 10, self._filter)
-        self.status.pack(side="right")
+        self.failures = _label(tabs, size=9, color=DANGER)
+        self.failures.pack(side="right", padx=(0, px(8)))
+        self.successes = _label(tabs, size=9, color=SUCCESS)
+        self.successes.pack(side="right")
         foot = tk.Frame(box, bg=WHITE)
         foot.pack(side="bottom", fill="x", padx=px(12), pady=px(3))
         self.pager = tk.Frame(foot, bg=WHITE)
@@ -209,11 +224,13 @@ class UsageWindow(tk.Toplevel):
         self.prev.pack(side="right")
         self.footnote = _label(foot, size=9, width=1)
         self.footnote.pack(side="left", fill="x", expand=True)
+        tk.Frame(box, bg=LINE, height=1).pack(side="bottom", fill="x")
         self.tree = tree = ttk.Treeview(box, show="headings", style="Usage.Treeview", height=1, selectmode="browse")
         scroll = ttk.Scrollbar(box, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         tree.pack(fill="both", expand=True)
+        tree.tag_configure("alternate", background=PANEL)
         tree.tag_configure("failed", foreground=DANGER)
         tree.bind("<Double-Button-1>", self._details)
         tree.bind("<Return>", self._details)
@@ -268,11 +285,13 @@ class UsageWindow(tk.Toplevel):
             if self._query() != self.query:
                 self._range_changed()
             else:
-                self.sync.configure(text=" 刷新  " + _clock(time.time()), state="normal")
+                self.sync.configure(text="  刷新", state="normal")
                 if job.exception():
+                    self.updated.configure(text="")
                     self._show(summarize([], time.time(), self.period.current()))
                     self.notice.configure(text="用量统计暂时无法加载，请刷新。", fg=DANGER)
                 else:
+                    self.updated.configure(text="更新于 " + _clock(time.time()))
                     self._show(job.result())
         if not self.clearing and not self.pending:
             elapsed = time.monotonic() - self.last_refresh
@@ -296,7 +315,10 @@ class UsageWindow(tk.Toplevel):
             button.configure(text=_metric(result.total, i, True))
         for i, items in enumerate((result.rows, result.by_provider, result.by_model)):
             self.tabs[i].configure(text=f"{TABS[i]}   {len(items):,}")
-        self.footnote.configure(text="≈ 按官方价估算     * 部分请求有数据     — 未返回或未定价     双击查看明细")
+        success, total = result.total.success, result.total.requests
+        self.successes.configure(text=f"成功  {success:,}" if total else "")
+        self.failures.configure(text=f"    失败  {total - success:,}" if total > success else "")
+        self.footnote.configure(text="≈ 官方价估算      * 数据不全      — 未返回或未定价      双击查看明细")
         self._draw()
         self._page()
 
@@ -304,7 +326,7 @@ class UsageWindow(tk.Toplevel):
     def _highlight(buttons, selected):
         for i, b in enumerate(buttons):
             b.state(["selected" if i == selected else "!selected"])
-            b.underline.configure(bg=INK if i == selected else WHITE)
+            b.underline.configure(bg=ACCENT if i == selected else WHITE)
 
     def _metric_select(self, metric):
         self.metric = metric
@@ -317,7 +339,8 @@ class UsageWindow(tk.Toplevel):
         if result is None:
             return
         interval = "小时" if result.interval == 3600 else "天"
-        self.caption.configure(text=f"{METRICS[metric]} · 按{interval}")
+        self.caption.configure(text=f"{METRICS[metric]}  ·  每{interval}")
+        self._axis = None
         self._hover(None)
         width, height = c.winfo_width(), c.winfo_height()
         values = [b.values[metric] for b in result.buckets]
@@ -335,9 +358,12 @@ class UsageWindow(tk.Toplevel):
         empty = not result.rows or result.total.values[metric] is None
         if empty:
             ticks = 1
+        else:
+            self._axis = start, step, top, bottom
+            c.create_rectangle(0, 0, 0, 0, fill=SELECTED, outline="", state="hidden", tags="bucket")
         for t in range(ticks + 1):
             y = bottom - (bottom - top) * t / ticks
-            c.create_line(start, y, width, y, fill=LINE)
+            c.create_line(start, y, width, y, fill=LINE, dash=(px(3), px(3)) if t else ())
             if not empty and (t == 0 or maximum > 0):
                 value = maximum * (t / ticks)
                 label = _value(metric, int(value) if metric in (1, 2) else value, True)
@@ -353,27 +379,30 @@ class UsageWindow(tk.Toplevel):
                 c.create_text(x, bottom + px(14), text=_clock(result.since + i * result.interval, fmt),
                               font=(FONT, 8), fill=MUTED)
             if v:
-                half = min(step * .38, px(40))
+                half = min(step * .32, px(28))
                 y = bottom - max(2, (bottom - top) * (v / maximum))
                 left, right = x - half, x + half
-                r = min(px(3), bottom - y)
+                r = min(px(4), bottom - y, half)
                 c.create_polygon(left, bottom, left, bottom, left, y + r, left, y, left + r, y,
                                  right - r, y, right, y, right, y + r, right, bottom, right, bottom,
-                                 smooth=True, fill=TEAL, tags=f"b{i}")
-        self._axis = start, step
+                                 smooth=True, fill=ACCENT, tags=f"b{i}")
 
     def _hover(self, event):
         result, metric = self.summary, self.metric
         if not result:
             return
-        self.chart.itemconfigure("current_bar", fill=TEAL)
+        self.chart.itemconfigure("current_bar", fill=ACCENT)
         self.chart.dtag("current_bar")
-        if event and hasattr(self, "_axis"):
-            start, step = self._axis
+        self.chart.itemconfigure("bucket", state="hidden")
+        if event and self._axis:
+            start, step, top, bottom = self._axis
             i = int((event.x - start) // step)
             if 0 <= i < len(result.buckets):
+                x = start + i * step
+                self.chart.coords("bucket", x, top, x + step, bottom)
+                self.chart.itemconfigure("bucket", state="normal")
                 self.chart.addtag_withtag("current_bar", f"b{i}")
-                self.chart.itemconfigure("current_bar", fill="#006e89")
+                self.chart.itemconfigure("current_bar", fill="#1849a4")
                 start = result.since + i * result.interval
                 end = start + result.interval
                 fmt = "%m/%d %H:%M"
@@ -381,8 +410,9 @@ class UsageWindow(tk.Toplevel):
                                            f"{METRICS[metric]}   {_metric(result.buckets[i], metric)}")
                 return
         known = result.total.coverage[metric]
-        self.detail.configure(text=f"{METRICS[metric]}   {_metric(result.total, metric)}      "
-                                   f"有数据的请求   {known:,} / {result.total.requests:,}")
+        coverage = f"      数据覆盖  {known:,} / {result.total.requests:,} 次请求" if metric != 1 else ""
+        label = "整体命中率" if metric == 3 else "合计"
+        self.detail.configure(text=f"{label}  {_metric(result.total, metric)}{coverage}" if result.rows else "")
 
     def _tab_select(self, tab):
         self.tab, self.page = tab, 0
@@ -428,11 +458,12 @@ class UsageWindow(tk.Toplevel):
             return
         self.empty.place_forget()
         for i, item in enumerate(items[offset:offset + PAGE], offset):
+            tags = ("alternate",) if i % 2 else ()
             if self.tab:
                 name, stats = item
                 tree.insert("", "end", values=(name, f"{stats.requests:,}", f"{stats.success / stats.requests:.1%}",
                                                _metric(stats, 0), _metric(stats, 2), _metric(stats, 3),
-                                               f"{stats.elapsed / stats.requests:.2f}s"))
+                                               f"{stats.elapsed / stats.requests:.2f}s"), tags=tags)
             else:
                 cost = _value(0, data.costs[i])
                 if data.costs[i] is not None and item.cost_usd is None:
@@ -443,7 +474,7 @@ class UsageWindow(tk.Toplevel):
                 tree.insert("", "end", values=(_clock(item.started, "%m/%d %H:%M:%S"), item.source,
                                                item.provider, item.model, item.status, cost, *counts,
                                                f"{item.elapsed:.2f}s"),
-                            tags=() if 200 <= item.status < 300 else ("failed",))
+                            tags=tags if 200 <= item.status < 300 else (*tags, "failed"))
         tree.yview_moveto(top)
 
     def _details(self, event):

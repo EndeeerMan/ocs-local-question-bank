@@ -4,6 +4,8 @@ import re
 import time
 import uuid
 
+from usage_tokens import reply_tokens
+
 
 def _items(value):
     if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
@@ -171,17 +173,6 @@ def _extract(data, target):
     return text, reason
 
 
-def _usage(data, target):
-    usage = data.get("usageMetadata" if target == "genai" else "usage")
-    if not isinstance(usage, dict):
-        return None
-    def count(*fields):
-        return sum(usage[k] for k in fields if type(usage.get(k)) is int)
-    return (count("input_tokens", "prompt_tokens", "promptTokenCount",
-                  "cache_creation_input_tokens", "cache_read_input_tokens"),
-            count("output_tokens", "completion_tokens", "candidatesTokenCount", "thoughtsTokenCount"))
-
-
 def reply_text(data: dict, target: str):
     try:
         text, reason = _extract(data, target)
@@ -197,13 +188,11 @@ def convert_response(data: dict, source: str, target: str, model: str) -> dict:
     token, now = uuid.uuid4().hex, int(time.time())
     truncated = reason in ("length", "max_tokens", "MAX_TOKENS", "max_output_tokens")
     filtered = reason in ("content_filter", "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT")
-    counts = _usage(data, target)
     if source == "chat":
         result = {"id": "chatcmpl-" + token, "object": "chat.completion", "created": now,
                   "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                   "finish_reason": "length" if truncated else "content_filter" if filtered else "stop"}]}
-        if counts:
-            result["usage"] = {"prompt_tokens": counts[0], "completion_tokens": counts[1], "total_tokens": sum(counts)}
+        input_key, output_key = "prompt_tokens", "completion_tokens"
     elif source == "responses":
         status = "incomplete" if truncated or filtered else "completed"
         message = {"type": "message", "id": "msg_" + token, "role": "assistant", "status": status,
@@ -212,8 +201,12 @@ def convert_response(data: dict, source: str, target: str, model: str) -> dict:
                   "model": model, "output": [message], "status": status, "output_text": text}
         if truncated or filtered:
             result["incomplete_details"] = {"reason": "max_output_tokens" if truncated else "content_filter"}
-        if counts:
-            result["usage"] = {"input_tokens": counts[0], "output_tokens": counts[1], "total_tokens": sum(counts)}
+        input_key, output_key = "input_tokens", "output_tokens"
     else:
         raise ValueError("无法生成该客户端协议的回复。")
+    counts = reply_tokens(data, target)
+    usage = {input_key: counts.input, output_key: counts.output, "total_tokens": counts.total}
+    known = {key: value for key, value in usage.items() if value is not None}
+    if known:
+        result["usage"] = known
     return result

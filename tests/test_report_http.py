@@ -114,6 +114,21 @@ class ReportHTTP(unittest.TestCase):
         self.assertEqual([p.label for p in report.images],
                          ["题干 [图片1]"] + [f"选项 {c} [图片{i}]" for i, c in enumerate("ABCD", 2)])
 
+    def test_report_usage_includes_cache_and_generated_tokens(self):
+        for protocol, fields, expected in (
+            ("anthropic", {"usage": {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 2,
+                                     "cache_read_input_tokens": 80}}, "输入 92 · 输出 5 · 合计 97 Token"),
+            ("genai", {"usageMetadata": {"promptTokenCount": 90, "toolUsePromptTokenCount": 3,
+                                         "candidatesTokenCount": 5, "thoughtsTokenCount": 4,
+                                         "totalTokenCount": 102}}, "输入 93 · 输出 9 · 合计 102 Token"),
+        ):
+            with self.subTest(protocol=protocol):
+                self.http.use(protocol)
+                self.http.up.reply = 200, {**reply(protocol, "B"), **fields}, "application/json"
+                code, response = self.http.call(test_proxy.CHAT, picture_question("chat"))
+                self.assertEqual(code, 200)
+                self.assertEqual(self.receive(code, response).usage, expected)
+
     def test_completion_and_sanitized_custom_request(self):
         self.http.use(auth="query", headers={"X-Token": "private-header"},
                       ocs_bodies={"chat": {"metadata": {"api_key": "private-body"}}})

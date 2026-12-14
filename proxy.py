@@ -226,12 +226,33 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers["Content-Length"])
             if not 0 < size <= MAX_REQUEST:
                 raise ProxyError(413, "请求体为空或超过 40 MiB。")
-            data = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            self.body_read = True
+            if len(raw) != size:
+                raise ProxyError(400, "请求体传输不完整。")
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError
             return data
         except (ValueError, RecursionError):
             raise ProxyError(400, "请求体必须是有效的 JSON 对象。") from None
+
+    def _discard_unread_body(self):
+        # Windows 在仍有入站数据时关闭套接字可能重置连接，导致客户端收不到错误。
+        # 错误响应已发出。只限时丢弃长度明确的剩余字节，不解码或转发。
+        if self.body_read or self.headers.get("Transfer-Encoding"):
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
+            return
+        remaining = min(int(lengths[0]), MAX_REQUEST)
+        deadline = time.monotonic() + 0.2
+        while remaining:
+            self.connection.settimeout(_remaining(deadline))
+            chunk = self.rfile.read1(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
 
     def _authorize(self, query):
         if not self.config.token:
@@ -395,6 +416,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.config = self.server.config
+        self.body_read = False
         self.trace = None
         self.request_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.ocs_info = ""
@@ -419,6 +441,7 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 failure = {"error": {"message": detail, "code": status}}
                 self._reply(status, failure, cors=True)
+                self._discard_unread_body()
                 if self.trace is not None:
                     self.trace.result = failure
         elapsed = time.monotonic() - self.request_start

@@ -63,7 +63,11 @@ class LogWindowTests(unittest.TestCase):
         root.withdraw()
         self.addCleanup(root.destroy)
         self.addCleanup(root.update_idletasks)
-        self.app = App(root, Settings())
+        # 默认目录可能已有真实历史，打开日志时会自动切换到本地记录。
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.app = App(root, Settings(log_directory=folder))
+        self.addCleanup(self.app.journal.close)
+        self.addCleanup(self.app.usage.close)
         self.app.logs()
         self.win = self.app.log_window
         self.win.withdraw()

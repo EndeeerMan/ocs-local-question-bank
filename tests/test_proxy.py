@@ -132,6 +132,27 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.call(RESP, {"input": "问题", "stream": True})[0], 400)
         self.assertFalse(self.up.received)
 
+    def test_rejected_large_body_returns_json_error_without_forwarding(self):
+        # 数据超过套接字缓冲区，Windows 在提前关闭连接时可能丢弃错误响应。
+        body = {"data": "x" * (512 * 1024)}
+        for headers, expected in (({}, 401), ({**LOCAL, "Content-Type": "text/plain"}, 415)):
+            with self.subTest(status=expected):
+                status, reply = self.call(body=body, headers=headers)
+                self.assertEqual((status, reply["error"]["code"]), (expected, expected))
+        self.assertFalse(self.up.received)
+
+    def test_short_body_is_rejected_even_if_the_received_json_is_valid(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        body = json.dumps(QUESTION).encode()
+        conn.request("POST", CHAT, body, {**LOCAL, "Content-Type": "application/json",
+                                         "Content-Length": str(len(body) + 1)})
+        conn.sock.shutdown(socket.SHUT_WR)
+        with conn.getresponse() as response:
+            self.assertEqual(response.status, 400)
+            self.assertEqual(json.loads(response.read())["error"]["code"], 400)
+        self.assertFalse(self.up.received)
+
     def test_cross_protocol_images(self):
         url = "data:image/jpeg;base64,/9j/"
         self.use("anthropic")
