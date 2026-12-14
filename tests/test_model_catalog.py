@@ -5,9 +5,9 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from model_catalog import list_models
-from proxy import ProxyError
-from settings import Provider
+from ocs_proxy.model_catalog import list_models
+from ocs_proxy.proxy import ProxyError
+from ocs_proxy.settings import Provider
 
 
 class CatalogHandler(BaseHTTPRequestHandler):
@@ -87,5 +87,5 @@ class ModelCatalog(unittest.TestCase):
                     list_models(replace(self.p, auth="query"), 5)
                 self.assertNotIn(self.p.key, str(error.exception))
                 self.assertEqual(len(self.server.calls), 1)
-        with patch("model_catalog.MAX_BYTES", 4), self.assertRaisesRegex(ProxyError, "过大"):
+        with patch("ocs_proxy.model_catalog.MAX_BYTES", 4), self.assertRaisesRegex(ProxyError, "过大"):
             list_models(self.p, 5)

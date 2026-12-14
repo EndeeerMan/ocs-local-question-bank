@@ -1,12 +1,15 @@
-"""验证填空答案的 JSON 格式及本地 OCS 源码实际采用的填入顺序。"""
+"""验证选择题与填空答案结构、代理返回状态以及 OCS 实际采用的填入顺序。"""
 
 import json
 from pathlib import Path
+from queue import Queue
 import shutil
 import subprocess
 import unittest
 
-from completion import normalize_completion
+from ocs_proxy.questions import normalize_completion, validate_answer
+from ocs_proxy.proxy import Proxy
+import test_proxy
 
 
 CASES = (
@@ -75,3 +78,97 @@ class CompletionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(parts, answers)
                 self.assertEqual(result, {"finish": True, "answers": answers})
+
+
+def question(kind="single", options="甲\n乙\n丙", title="请选择", **context):
+    return {
+        "ocs_context": dict(type=kind, options=options, title=title, **context),
+        "messages": [{"role": "user", "content": f"{kind}\n{title}\n{options}"}],
+    }
+
+
+class ChoiceAnswers(unittest.TestCase):
+    def test_out_of_range_and_single_with_multiple_letters(self):
+        for kind in ("single", "multiple", "单选题", "多选"):
+            for raw in ("D", "答案：Ｚ", "AD", "A、D", "**正确答案为 E**", "（d）", '["A","D"]'):
+                with self.subTest(kind=kind, raw=raw), self.assertRaisesRegex(ValueError, "范围"):
+                    validate_answer(question(kind), "chat", raw)
+        for raw in ("AC", "CB", "A，Ｂ", "a # c", "A\nC", '["B", "A"]'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "单选题"):
+                validate_answer(question(), "chat", raw)
+            validate_answer(question("multiple"), "chat", raw)
+
+    def test_option_text_custom_output_and_ambiguous_boundaries(self):
+        for raw in ("X", "AB", "DNA", "C#", "A good day", "答案：AB", "x + y", "B 代表第二项。"):
+            with self.subTest(raw=raw):
+                validate_answer(question(options="X\nAB\nDNA\nC#"), "chat", raw)
+        for options in ("", "A. 甲 B. 乙 C. 丙", "A. 甲\nC. 丙"):
+            validate_answer(question(options=options), "chat", "C")
+        for kind in ("completion", "short_answer", "judgement", "unknown"):
+            validate_answer(question(kind), "chat", "AZ")
+
+    def test_multiline_labels_and_legacy_input(self):
+        body = question(options="（Ａ）甲\n[图片1]\nB. 乙\n[图片2]")
+        validate_answer(body, "chat", "B")
+        with self.assertRaisesRegex(ValueError, "范围"):
+            validate_answer(body, "chat", "C")
+        message = "single\n请选择\n甲\n乙"
+        for source, data in (
+            ("responses", {"input": message}),
+            ("chat", {"messages": [{"role": "user", "content": "single\n旧题\n甲\n乙\n丙"},
+                                   {"role": "user", "content": message}]}),
+            ("genai", {"contents": {"role": "user", "parts": [{"text": message}]}}),
+            ("anthropic", {"messages": [{"role": "user", "content": [{"type": "text", "text": message}]}]}),
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "范围"):
+                validate_answer(data, source, "C")
+
+
+class CompletionAnswers(unittest.TestCase):
+    def test_damaged_array_is_not_returned_as_plain_text(self):
+        for raw in ('["甲", "乙"', '答案：["甲",', '["甲","乙",]', '["甲" "乙"]',
+                    '```json\n["甲","乙', '{"answers":["甲"]', '{"answer":null}',
+                    '"甲","乙"]', '[1,2', '[1,]', '[NaN]', '[1e999]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError) as failure:
+                normalize_completion(raw, 2)
+            self.assertNotIn("甲", str(failure.exception))
+
+    def test_math_code_and_unconfirmed_count(self):
+        for raw in ("[0,1)", "[x,y]", '["甲", "乙"][0]', "[i for i in range(3)]", "C#; Java"):
+            with self.subTest(raw=raw):
+                self.assertEqual(json.loads(normalize_completion(raw, 1)), [raw])
+        self.assertEqual(json.loads(normalize_completion('["甲","乙","甲"]', 2)), ["甲", "乙", "甲"])
+        self.assertEqual(json.loads(normalize_completion('{"answers":[0,-2]}', 2)), ["0", "-2"])
+
+
+class ValidationHTTP(unittest.TestCase):
+    def test_one_attempt_per_bad_answer_and_estimates_only_warn(self):
+        http = test_proxy.ProxyTests()
+        self.addCleanup(http.doClassCleanups)
+        http.setUpClass()
+        reports = Queue()
+        http.proxy = Proxy(report=http.logs.append, on_question=reports.put)
+        self.addCleanup(http.proxy.stop)
+        http.setUp()
+        for data, raw, expected in (
+            (question(), "AC", 502),
+            (question("multiple"), "D", 502),
+            (question("completion", "", "___ 和 ___"), '["甲",', 502),
+            (question("completion", "", "___ 和 ___", blank_count=2), '["甲"]', 502),
+            (question("completion", "", "___ 和 ___"), '["甲"]', 200),
+        ):
+            with self.subTest(data=data, raw=raw):
+                http.up.received.clear()
+                http.up.reply = 200, {"choices": [{"message": {"content": raw}}]}, "application/json"
+                code, body = http.call(body=data)
+                self.assertEqual(code, expected, body)
+                self.assertEqual(len(http.up.received), 1)
+                report = reports.get(timeout=2)
+                self.assertEqual((report.upstream_status, report.status, report.answer), (200, expected, raw))
+                if expected == 502:
+                    self.assertTrue(report.error)
+                    self.assertEqual(report.ocs_answer, "")
+                    self.assertNotIn(raw, body["error"]["message"])
+                else:
+                    self.assertEqual(report.ocs_answer, raw)
+                    self.assertIn("题面估计", report.warnings)

@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 
-from bridge import convert_request, convert_response
+from ocs_proxy.bridge import convert_request, convert_response
 
 
 IMAGE = "data:image/jpeg;base64,/9j/"

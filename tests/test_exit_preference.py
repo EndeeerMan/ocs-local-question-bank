@@ -13,10 +13,11 @@ from tkinter import ttk
 import unittest
 from unittest.mock import Mock, patch
 
-from log_session import LogSession
-from settings import Provider, Settings, _protect, load, save
+from ocs_proxy.history import LogSession
+from ocs_proxy.transport import Activity
+from ocs_proxy.settings import Provider, Settings, _protect, load, save
 from test_log_window import example
-from ui import App
+from ocs_proxy.ui import App
 
 
 class ExitPreference(unittest.TestCase):
@@ -43,9 +44,9 @@ class ExitPreference(unittest.TestCase):
     def test_settings_switch_persists_across_reopening_and_cancel_is_ignored(self):
         home = Path(self.enterContext(TemporaryDirectory()))
         path = home / "test.dpapi"
-        self.enterContext(patch("ui.HOME", home))
-        self.enterContext(patch("ui.save", side_effect=lambda config: save(config, path)))
-        errors = self.enterContext(patch("ui.messagebox.showerror"))
+        self.enterContext(patch("ocs_proxy.ui.HOME", home))
+        self.enterContext(patch("ocs_proxy.ui.save", side_effect=lambda config: save(config, path)))
+        errors = self.enterContext(patch("ocs_proxy.ui.messagebox.showerror"))
         initial = Settings(log_directory=str(home / "logs"), auto_save_logs=True, ocs_retries=3)
         save(initial, path)
         for expected in (True, False):
@@ -93,12 +94,13 @@ class ExitBehavior(unittest.TestCase):
         self.report = example()
         app._closing = False
         app.root, app.last, app.proxy, app.usage = Mock(), Mock(), Mock(), Mock()
+        app.proxy.activity = Activity()
         app.events = Queue()
         app.original = Provider()
         app._provider = Mock(return_value=app.original)
-        self.ask = self.enterContext(patch("ui.messagebox.askyesnocancel", return_value=None))
-        self.discard = self.enterContext(patch("ui.messagebox.askyesno", return_value=False))
-        self.error = self.enterContext(patch("ui.messagebox.showerror"))
+        self.ask = self.enterContext(patch("ocs_proxy.ui.messagebox.askyesnocancel", return_value=None))
+        self.discard = self.enterContext(patch("ocs_proxy.ui.messagebox.askyesno", return_value=False))
+        self.error = self.enterContext(patch("ocs_proxy.ui.messagebox.showerror"))
 
     def configure(self, ask, auto=False):
         self.app.config = replace(self.app.config, ask_save_logs_on_exit=ask, auto_save_logs=auto)
@@ -127,6 +129,57 @@ class ExitBehavior(unittest.TestCase):
         self.app.close()
         self.ask.assert_not_called()
         self.assert_closed()
+
+    def test_wait_for_last_request_before_asking_to_save(self):
+        active = self.app.proxy.activity
+        self.assertTrue(active.enter())
+        self.ask.return_value = True
+        self.app.close()
+        self.assertFalse(active.enter())
+        self.app.root.destroy.assert_not_called()
+        self.app.journal.record_question(self.report)
+        self.app.events.put("本次请求处理完成")
+        active.leave()
+        self.settle()
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertEqual(self.archive.get(1), self.report)
+        self.assertIn("本次请求处理完成", self.archive.list_messages()[1][0])
+        self.assert_closed()
+
+    def test_cancel_exit_resumes_accepting_requests(self):
+        active = self.app.proxy.activity
+        self.assertTrue(active.enter())
+        self.app.close()
+        self.assertFalse(self.app._closing)
+        self.assertTrue(active.enter())
+        active.leave()
+        active.leave()
+        self.app.close()
+        self.assert_closed()
+
+    def test_wait_can_be_interrupted(self):
+        active = self.app.proxy.activity
+        self.assertTrue(active.enter())
+        self.ask.side_effect = [True, False]
+        self.app.close()
+        self.app.root.after.reset_mock()
+        self.app._wait_requests(0)
+        self.assert_closed()
+        active.leave()
+
+    def test_new_edits_during_wait_are_not_discarded(self):
+        active = self.app.proxy.activity
+        self.assertTrue(active.enter())
+        self.ask.return_value = True
+        self.app.close()
+        self.app._provider.return_value = replace(self.app.original, name="新编辑")
+        active.leave()
+        self.settle()
+        self.assertFalse(self.app._closing)
+        self.app.root.destroy.assert_not_called()
+        self.discard.assert_called_once()
+        self.assertTrue(active.enter())
+        active.leave()
 
     def test_default_cancel_preserves_report_then_yes_waits_and_saves_once(self):
         self.app.journal.record_question(self.report)

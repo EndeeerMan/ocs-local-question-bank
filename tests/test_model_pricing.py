@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import model_pricing
-from usage_store import Usage
+from ocs_proxy import pricing as model_pricing
+from ocs_proxy.usage import Usage
 
 
 BASE = {"input": 2, "output": 8}

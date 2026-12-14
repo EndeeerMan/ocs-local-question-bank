@@ -4,7 +4,7 @@ import socket
 import unittest
 from unittest.mock import Mock, patch
 
-import images
+from ocs_proxy import images
 
 
 URL = "https://cdn.example/img?a=1&b=2"
@@ -92,8 +92,8 @@ def addresses(ip):
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 80))]
 
 
-@patch("images.socket.socket")
-@patch("images.socket.getaddrinfo")
+@patch("ocs_proxy.images.socket.socket")
+@patch("ocs_proxy.images.socket.getaddrinfo")
 class Download(unittest.TestCase):
     def test_https_uses_original_hostname(self, resolve, create):
         resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]

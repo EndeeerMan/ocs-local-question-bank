@@ -10,11 +10,9 @@ import unittest
 from unittest.mock import Mock
 from zipfile import ZipFile
 
-from log_archive import Archive
-from log_bundle import export_bundle
-from question_report import QuestionTrace
-from report_html import render_html
-from report_view import QuestionView
+from ocs_proxy.history import Archive, export_bundle
+from ocs_proxy.report import QuestionTrace, render_html
+from ocs_proxy.ui_report import QuestionView
 from test_log_archive import SAMPLE
 
 
@@ -61,6 +59,8 @@ class LegacyRetryTests(unittest.TestCase):
         self.archive.save([("old", SAMPLE)], [("m", "原运行记录")])
         # 在临时目录重建 v1 格式，保留原有题目、图片、消息与唯一编号。
         with closing(sqlite3.connect(self.archive.path)) as db, db:
+            db.execute("ALTER TABLE reports DROP COLUMN diagnostics")
+            db.execute("ALTER TABLE reports DROP COLUMN warnings")
             db.execute("ALTER TABLE reports DROP COLUMN retries")
             db.execute("PRAGMA user_version = 1")
 
@@ -82,10 +82,27 @@ class LegacyRetryTests(unittest.TestCase):
         self.assertEqual(restored.list_messages(), (1, ("原运行记录",)))
         self.assertEqual(self.archive.path.read_bytes(), original)
 
+    def test_v2_read_and_upgrade_with_diagnostics(self):
+        with closing(sqlite3.connect(self.archive.path)) as db, db:
+            db.execute("ALTER TABLE reports ADD COLUMN retries TEXT NOT NULL DEFAULT ''")
+            db.execute("PRAGMA user_version = 2")
+        original = self.archive.path.read_bytes()
+        self.assertEqual(self.archive.get(1), SAMPLE)
+        self.assertEqual(original, self.archive.path.read_bytes())
+        new = replace(SAMPLE, warnings="选项 A <缺图>", diagnostics="第 1 次 · 0.333 秒 · $0.12", retries=HISTORY)
+        self.archive.save([("new", new)], [])
+        self.assertEqual(self.version(self.archive), 3)
+        self.assertEqual(self.archive.get(1), SAMPLE)
+        self.assertEqual(self.archive.get(2), new)
+        with ZipFile(export_bundle(self.archive, self.root / "v2")) as bundle:
+            html = bundle.read("reports/000002.html").decode()
+            self.assertIn(escape(new.warnings), html)
+            self.assertIn(new.diagnostics, html)
+
     def test_save_upgrades_once_and_zip_retains_history(self):
         new = replace(SAMPLE, retries=HISTORY)
         self.assertEqual(self.archive.save([("new", new)], []), (1, 0))
-        self.assertEqual(self.version(self.archive), 2)
+        self.assertEqual(self.version(self.archive), 3)
         self.assertEqual(self.archive.save([("old", new)], []), (0, 0))
         self.assertEqual(self.archive.get(1), SAMPLE)
         self.assertEqual(self.archive.get(2), new)

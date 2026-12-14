@@ -5,8 +5,9 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
-from settings import PROTOCOLS, SETTINGS, Settings, load
-from ui import App
+from ocs_proxy import APP_ICON, PROTOCOLS
+from ocs_proxy.settings import SETTINGS, Provider, Settings, load
+from ocs_proxy.ui import App
 
 
 def main():
@@ -14,9 +15,8 @@ def main():
         ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
     root.withdraw()
-    icon = Path(__file__).with_name("app.ico")
-    if icon.exists():
-        root.iconbitmap(default=str(icon))
+    if APP_ICON.is_file():
+        root.iconbitmap(default=str(APP_ICON))
     # 打包后也能在不读取个人配置、不显示窗口和不联网的情况下验证 Tk 资源。
     if sys.argv[1:] == ["--self-test"]:
         app = App(root, Settings())
@@ -26,13 +26,15 @@ def main():
             root.update_idletasks()
             root.grab_current().destroy()
             app._sample_request(app._provider())
-        from question_report import QuestionTrace
-        from report_html import render_html
-        from report_view import Image
-        from settings import Provider
+        from ocs_proxy.report import QuestionTrace, render_html
+        from ocs_proxy.ui_controls import app_icon
+        from ocs_proxy.ui_report import Image
+        if not APP_ICON.is_file() or (Image is not None and not app_icon(root, 16)):
+            root.destroy()
+            return 6
         if Image is not None:
             from io import BytesIO
-            from image_clarity import improve_small_image
+            from ocs_proxy.content import improve_small_image
             test_pic = Image.new("RGB", (160, 40), "white")
             test_pic.paste("black", (8, 15, 134, 17))
             buffer = BytesIO()
@@ -61,7 +63,7 @@ def main():
             return 1
         from tempfile import TemporaryDirectory
         import time
-        from usage_store import Usage
+        from ocs_proxy.usage import Usage
         from zipfile import ZipFile
         with TemporaryDirectory() as folder:
             app.usage.configure(Path(folder))
@@ -82,7 +84,10 @@ def main():
             win = app.log_window
             win.scope.current(1)
             win._switch()
-            root.update_idletasks()
+            deadline = time.monotonic() + 10
+            while win.history_busy and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
             with ZipFile(next(Path(folder).glob("*.zip"))) as bundle:
                 if (win._report(win.current) != report or len(win.view._slots) != 5
                         or not {"ocs-history.sqlite3", "index.html", "runtime.log",

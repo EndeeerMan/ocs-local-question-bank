@@ -7,7 +7,7 @@ from queue import Empty, Queue
 import threading
 import unittest
 
-from proxy import Proxy, encode
+from ocs_proxy.proxy import Proxy, encode
 from test_native_ocs import reply
 import test_proxy
 

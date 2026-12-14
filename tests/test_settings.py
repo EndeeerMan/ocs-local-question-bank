@@ -7,10 +7,21 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from settings import BASES, PROTOCOLS, Provider, Settings, load, save
+from ocs_proxy.settings import BASES, PROTOCOLS, Provider, Settings, load, save
 
 
 class EndpointTests(unittest.TestCase):
+    def test_ocs_policy_defaults_and_validation(self):
+        config = Settings()
+        self.assertFalse(config.merge_ocs)
+        self.assertEqual(config.missing_images, "continue")
+        for value in ("all", "any", "continue"):
+            Settings(missing_images=value, merge_ocs=True).validate()
+        for values in ({"merge_ocs": 1}, {"merge_ocs": "false"}, {"missing_images": []},
+                       {"missing_images": "ignore"}, {"missing_images": None}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                Settings(**values).validate()
+
     def test_retry_bounds(self):
         for invalid in (True, 1.5, "1", None, -1, 6):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "重试"):
@@ -18,7 +29,7 @@ class EndpointTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "使用 Windows DPAPI 模拟升级旧配置")
     def test_prompt_upgrade_only_for_exact_previous_default(self):
-        from ocs_request import DEFAULT_PROMPT, LAYOUT_PROMPT, PREVIOUS_PROMPT
+        from ocs_proxy.questions import DEFAULT_PROMPT, LAYOUT_PROMPT, PREVIOUS_PROMPT
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "settings.dpapi"
             custom = LAYOUT_PROMPT + "\n我的自定义要求"
@@ -35,8 +46,8 @@ class EndpointTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "使用 Windows DPAPI 模拟升级旧配置")
     def test_existing_profile_keeps_its_custom_json(self):
-        from settings import _protect
-        from ocs_request import make_request
+        from ocs_proxy.settings import _protect
+        from ocs_proxy.questions import make_request
         legacy = {"providers": [{"name": "旧配置", "model": "sample", "key": "test-only",
                                  "ocs_bodies": {"chat": {"temperature": 0.15}}}]}
         with tempfile.TemporaryDirectory() as folder:
@@ -86,7 +97,7 @@ class EndpointTests(unittest.TestCase):
             for secret in (b"test-upstream-key", b"private-value", b"private-token"):
                 self.assertNotIn(secret, data)
             self.assertEqual(load(path), config)
-            with patch("settings.os.replace", side_effect=OSError("locked")), self.assertRaises(OSError):
+            with patch("ocs_proxy.settings.os.replace", side_effect=OSError("locked")), self.assertRaises(OSError):
                 save(replace(config, token="new"), path)
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(list(path.parent.iterdir()), [path])
@@ -96,16 +107,16 @@ class EndpointTests(unittest.TestCase):
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
-        from ui import App
+        from ocs_proxy.ui import App
 
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        self.dialog = self.enterContext(patch("ui.messagebox.showerror"))
-        self.enterContext(patch("ui.messagebox.askyesno", return_value=True))
+        self.dialog = self.enterContext(patch("ocs_proxy.ui.messagebox.showerror"))
+        self.enterContext(patch("ocs_proxy.ui.messagebox.askyesno", return_value=True))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(folder) / "test.dpapi"
-        self.enterContext(patch("ui.save", side_effect=lambda c: save(c, self.path)))
+        self.enterContext(patch("ocs_proxy.ui.save", side_effect=lambda c: save(c, self.path)))
         with socket.socket() as temp:
             temp.bind(("127.0.0.1", 0))
             port = temp.getsockname()[1]
@@ -136,8 +147,15 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(load(self.path).ocs_retries, 2)
         entry.delete(0, "end")
         entry.insert(0, "4")
+        policy = next(w for w in widgets if isinstance(w, ttk.Combobox))
+        self.assertEqual(policy.current(), 0)
+        policy.current(2)
+        next(w for w in widgets if isinstance(w, ttk.Checkbutton) and "合并" in w["text"]).invoke()
         apply.invoke()
         self.assertEqual(load(self.path).ocs_retries, 4)
+        self.assertEqual(load(self.path).missing_images, "any")
+        self.assertTrue(server.config.merge_ocs)
+        self.assertEqual(load(self.path), server.config)
         self.assertIs(server, app.proxy.server)
         self.assertEqual(server.config.ocs_retries, 4)
 
@@ -194,7 +212,7 @@ class DesktopTests(unittest.TestCase):
         app.commit(False)
         original, server = app.config, app.proxy.server
         self.assertIsNotNone(server)
-        with patch("ui.save", side_effect=OSError("locked")):
+        with patch("ocs_proxy.ui.save", side_effect=OSError("locked")):
             app.delete(original.active)
         self.dialog.assert_called_once()
         self.assertIs(app.proxy.server, server)
@@ -304,7 +322,7 @@ class DesktopTests(unittest.TestCase):
         app = self.app
         app.key.set("test-only")
         app.model.set("keep-me")
-        with patch("ui.list_models", return_value=["alpha", "beta"]):
+        with patch("ocs_proxy.ui.list_models", return_value=["alpha", "beta"]):
             app.fetch_models()
             stale = app.events.get(timeout=3)
             app.url.set("https://another.example")

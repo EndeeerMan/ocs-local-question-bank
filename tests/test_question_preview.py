@@ -2,8 +2,8 @@
 import unittest
 from unittest.mock import patch
 
-from settings import PROTOCOLS, Provider
-from ui import App
+from ocs_proxy.settings import PROTOCOLS, Provider
+from ocs_proxy.ui import App
 
 
 IMAGE_COUNTS = {"single": 5, "multiple": 3, "completion": 1, "short_answer": 1}
@@ -15,7 +15,7 @@ class QuestionPreviewTests(unittest.TestCase):
         provider = Provider()
         self.assertEqual(App._sample_request(provider), App._sample_request(provider, "single"))
 
-    @patch("ui.make_request", return_value=({}, False, None, 0))
+    @patch("ocs_proxy.ui.make_request", return_value=({}, False, None, 0))
     def test_sample_matches_ocs_input(self, build):
         for kind, count in IMAGE_COUNTS.items():
             with self.subTest(kind=kind):

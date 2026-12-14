@@ -11,9 +11,9 @@ from dataclasses import replace
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from images import prepare_images
-from proxy import Proxy, check_provider
-from settings import Provider, Settings
+from ocs_proxy.question_images import prepare_ocs_images
+from ocs_proxy.proxy import Proxy, check_provider
+from ocs_proxy.settings import Provider, Settings
 
 CHAT = "/v1/chat/completions"
 RESP = "/v1/responses"
@@ -194,7 +194,7 @@ class ProxyTests(unittest.TestCase):
             ("anthropic", {"content": [{"type": "text", "text": "答案"}]}, "media_type"),
             ("genai", {"candidates": [{"content": {"parts": [{"text": "答案"}]}}]}, "inlineData"),
         ]
-        with patch("proxy.prepare_images", partial(prepare_images, fetch=fetch)):
+        with patch("ocs_proxy.proxy.prepare_ocs_images", partial(prepare_ocs_images, fetch=fetch)):
             for protocol, result, marker in cases:
                 with self.subTest(protocol=protocol):
                     self.use(protocol)

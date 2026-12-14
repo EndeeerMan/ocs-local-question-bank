@@ -13,14 +13,14 @@ from tkinter import ttk
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from campus_ui import ResizeHost, _GuiThreadInfo, _in_size_move
-from log_bundle import export_bundle
-from ocs_template import build_template
-from provider_list import endpoint_label
-from report_html import render_html
-from settings import BASES, PROTOCOLS, Provider, Settings
+from ocs_proxy.ui_controls import ResizeHost, _GuiThreadInfo, _in_size_move
+from ocs_proxy.history import export_bundle
+from ocs_proxy.template import build_template
+from ocs_proxy.ui_providers import endpoint_label
+from ocs_proxy.report import render_html
+from ocs_proxy.settings import BASES, PROTOCOLS, Provider, Settings
 from test_log_window import example
-from ui import App
+from ocs_proxy.ui import App
 
 
 def children(parent, kind):
@@ -47,7 +47,7 @@ class CampusWindowTests(unittest.TestCase):
         self.app = App(root, Settings(providers, log_directory=folder))
         self.addCleanup(self.app.journal.close)
         self.addCleanup(self.app.usage.close)
-        self.save = self.enterContext(patch("ui.save"))
+        self.save = self.enterContext(patch("ocs_proxy.ui.save"))
         root.deiconify()
         root.update()
 
@@ -116,7 +116,7 @@ class CampusWindowTests(unittest.TestCase):
         app = self.app
         app.edit_provider(0)
         app.name.set("尚未保存")
-        with patch("ui.messagebox.askyesno", return_value=False) as ask:
+        with patch("ocs_proxy.ui.messagebox.askyesno", return_value=False) as ask:
             app.back()
             self.root.update()
         ask.assert_called_once()
@@ -243,7 +243,7 @@ class CampusWindowTests(unittest.TestCase):
         app.name.set("未保存的新服务商")
         app.key.set("example")
         self.save.side_effect = OSError("locked")
-        with patch("ui.messagebox.showerror") as problem:
+        with patch("ocs_proxy.ui.messagebox.showerror") as problem:
             app.commit(False)
         problem.assert_called_once()
         app.open_search()
@@ -263,7 +263,7 @@ class CampusWindowTests(unittest.TestCase):
         self.assertGreater(app.cards.canvas.yview()[0], 0)
         app.open_search()
         app.cards.query.set("供应商 4")
-        with patch("ui.messagebox.askyesno", return_value=True):
+        with patch("ocs_proxy.ui.messagebox.askyesno", return_value=True):
             app.delete(4)
         self.assertEqual(app.config.active, 7)
         self.assertEqual(app.config.current.name, "供应商 8")
@@ -277,7 +277,7 @@ class CampusWindowTests(unittest.TestCase):
         self.assertLess(app.viewport.yview()[1], 1)
         combos = list(children(app.viewport, ttk.Combobox))
         self.assertEqual(len(combos), 3)
-        with patch("ui.messagebox.askyesno", return_value=False) as ask:
+        with patch("ocs_proxy.ui.messagebox.askyesno", return_value=False) as ask:
             for combo in combos:
                 app.viewport.yview_moveto(0)
                 combo.event_generate("<MouseWheel>", delta=-120)
@@ -329,7 +329,7 @@ class CampusWindowTests(unittest.TestCase):
         with patch.object(app.page, "place", wraps=app.page.place) as place:
             # 已经入队的普通调整也不能在系统拖动循环中触发整页排版。
             host.event_generate("<Configure>", width=1280, height=820)
-            with patch("campus_ui._in_size_move", return_value=True) as dragging:
+            with patch("ocs_proxy.ui_controls._in_size_move", return_value=True) as dragging:
                 for size in ("1280x820", "1320x820", "1320x1020"):
                     root.geometry(size)
                     self._wait(45)
@@ -360,10 +360,10 @@ class CampusWindowTests(unittest.TestCase):
             info.flags, info.hwndMoveSize = 2, frame
             return 1
 
-        with patch("campus_ui.ctypes.windll.user32.GetGUIThreadInfo", side_effect=query):
+        with patch("ocs_proxy.ui_controls.ctypes.windll.user32.GetGUIThreadInfo", side_effect=query):
             self.assertFalse(_in_size_move(self.root))
             self.assertTrue(_in_size_move(win))
-        with patch("campus_ui.ctypes.windll.user32.GetGUIThreadInfo", return_value=0):
+        with patch("ocs_proxy.ui_controls.ctypes.windll.user32.GetGUIThreadInfo", return_value=0):
             self.assertFalse(_in_size_move(win))
         win.destroy()
 
@@ -371,7 +371,7 @@ class CampusWindowTests(unittest.TestCase):
         host = self.app.page.master
         self._settle(host)
         width, height = host._size
-        with patch("campus_ui._in_size_move", return_value=True) as dragging, \
+        with patch("ocs_proxy.ui_controls._in_size_move", return_value=True) as dragging, \
                 patch.object(host.content, "place", wraps=host.content.place) as place:
             self.root.geometry(f"{width + 30}x{height + 70}")
             self._wait(45)
@@ -389,7 +389,7 @@ class CampusWindowTests(unittest.TestCase):
         win.attributes("-alpha", 0)
         self.root.update()
         host = next(children(win, ResizeHost))
-        with patch("campus_ui._in_size_move", return_value=True) as dragging:
+        with patch("ocs_proxy.ui_controls._in_size_move", return_value=True) as dragging:
             host.event_generate("<Configure>", width=host.winfo_width() + 4, height=host.winfo_height())
             self._wait(45)
             dragging.assert_called_with(win)

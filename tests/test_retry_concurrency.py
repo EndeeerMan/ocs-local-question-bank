@@ -10,8 +10,8 @@ import socket
 from threading import Barrier, Event, Lock, Thread
 import unittest
 
-from proxy import Proxy
-from settings import Provider, Settings
+from ocs_proxy.proxy import Proxy
+from ocs_proxy.settings import Provider, Settings
 
 
 def question_id(text):

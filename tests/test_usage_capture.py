@@ -7,12 +7,12 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from proxy import Proxy, ProxyError, check_provider
-from settings import Provider, Settings
+from ocs_proxy.proxy import Proxy, ProxyError, check_provider
+from ocs_proxy.settings import Provider, Settings
 from test_native_ocs import reply
 import test_proxy
 from test_retry_http import Replies, UNAVAILABLE
-from usage_capture import MAX_EVENT, UsageCapture
+from ocs_proxy.usage import MAX_EVENT, UsageCapture
 
 
 def counts(row):
@@ -156,7 +156,7 @@ class UsageHTTP(unittest.TestCase):
             self.events.get_nowait()
         response = {**test_proxy.ANSWER, "usage": {"total_tokens": 34}}
         self.http.up.reply = Replies(UNAVAILABLE, (200, response, "application/json"))
-        with patch("proxy.retry_delay", return_value=0):
+        with patch("ocs_proxy.proxy.retry_delay", return_value=0):
             code, result = self.http.call(body={**test_proxy.QUESTION, "model": "ocs-local"})
         self.assertEqual(code, 200, result)
         self.assertEqual(counts(self.event("OCS", 503)), (None,) * 4)
@@ -201,6 +201,6 @@ class UsageHTTP(unittest.TestCase):
             check_provider(p, 5, on_usage=callback)
         callback.assert_called_once()
         self.assertEqual(counts(self.event("API")), (None,) * 4)
-        with patch("proxy.UsageCapture", side_effect=RuntimeError):
+        with patch("ocs_proxy.proxy.UsageCapture", side_effect=RuntimeError):
             self.assertEqual(self.http.call(), (200, test_proxy.ANSWER))
         self.assertEqual(len(self.http.up.received), 3)

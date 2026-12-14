@@ -8,9 +8,9 @@ try:
 except ImportError:
     Image = None
 
-from ocs_request import default_body, make_request
-from question_report import QuestionTrace
-from settings import PROTOCOLS, Provider, Settings
+from ocs_proxy.questions import default_body, make_request
+from ocs_proxy.report import QuestionTrace
+from ocs_proxy.settings import PROTOCOLS, Provider, Settings
 
 
 def formula(n):

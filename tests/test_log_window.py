@@ -7,11 +7,11 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from ocs_request import make_request
-from question_report import QuestionTrace, ReportStore
-from settings import Provider, Settings
+from ocs_proxy.questions import make_request
+from ocs_proxy.report import QuestionTrace, ReportStore
+from ocs_proxy.settings import Provider, Settings
 from test_report_http import PNG, picture_question
-from ui import App
+from ocs_proxy.ui import App
 
 
 def example():
@@ -96,7 +96,7 @@ class LogWindowTests(unittest.TestCase):
         win.filter.current(0)
         win.query.set("看图判断")
         self.assertEqual(win.current, 1)
-        with patch("log_window.messagebox.askyesno", return_value=True):
+        with patch("ocs_proxy.ui_history.messagebox.askyesno", return_value=True):
             win.clear()
         self.assertIsNone(win.current)
         self.assertFalse(win.view._slots)
@@ -109,7 +109,7 @@ class LogWindowTests(unittest.TestCase):
         win._refresh()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.html"
-            with patch("log_window.filedialog.asksaveasfilename", return_value=str(path)):
+            with patch("ocs_proxy.ui_history.filedialog.asksaveasfilename", return_value=str(path)):
                 win.export_button.invoke()
             html = path.read_text(encoding="utf8")
             self.assertIn(PNG, html)
@@ -119,3 +119,27 @@ class LogWindowTests(unittest.TestCase):
         app.logs()
         app.log_window.withdraw()
         self.assertEqual(app.log_window.current, 1)
+
+    def test_warning_save_and_clear_reports_keeps_messages(self):
+        app, win = self.app, self.win
+        log = app.journal
+        log.reports.limit = 5
+        for _ in range(6):
+            log.record_question(self.report)
+        win._refresh()
+        win._status()
+        self.assertIn("保存本次", win.status["text"])
+        self.assertIn("已淘汰 1 题", win.status["text"])
+        self.assertFalse(log.archive.path.exists())
+        win.save_button.invoke()
+        self.assertTrue(win._action.result(timeout=5))
+        win._status()
+        self.assertFalse(log.capacity_warning())
+        self.assertFalse(log.auto)
+        self.assertEqual(log.archive.list_reports()[0], 5)
+        with patch("ocs_proxy.ui_history.messagebox.askyesno", return_value=True):
+            win.clear()
+        self.assertEqual(log.evicted_questions, 0)
+        self.assertNotIn("淘汰", win.status["text"])
+        self.assertTrue(log.history)
+        self.assertEqual(log.archive.list_reports()[0], 5)

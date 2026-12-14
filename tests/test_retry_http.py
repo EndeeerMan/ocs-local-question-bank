@@ -14,9 +14,9 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from images import prepare_images
-from ocs_retry import retry_delay, transient
-from proxy import Proxy
+from ocs_proxy.question_images import prepare_ocs_images
+from ocs_proxy.transport import retry_delay, transient
+from ocs_proxy.proxy import Proxy
 from test_native_ocs import reply
 from test_report_http import PNG, picture_question
 import test_proxy
@@ -101,7 +101,7 @@ class RetryHTTP(unittest.TestCase):
         question = deepcopy(picture_question("chat"))
         question["messages"][0]["content"][-1]["image_url"]["url"] = self.http.base + "/test.png"
         fetch = Mock(return_value=("image/png", base64.b64decode(PNG)))
-        with patch("proxy.prepare_images", side_effect=partial(prepare_images, fetch=fetch)) as prepare:
+        with patch("ocs_proxy.proxy.prepare_ocs_images", side_effect=partial(prepare_ocs_images, fetch=fetch)) as prepare:
             code, body = self.http.call(body=question)
         self.assertEqual(code, 200, body)
         self.assertEqual(body["choices"][0]["message"]["content"], "A")
@@ -171,7 +171,7 @@ class RetryHTTP(unittest.TestCase):
                         self.assertEqual(conn.recv(8192)[:1], b"\x16")
 
             task = pool.submit(interrupt)
-            with patch("proxy.retry_delay", return_value=0.01):
+            with patch("ocs_proxy.proxy.retry_delay", return_value=0.01):
                 code, body = self.http.call(body=picture_question("chat"))
             task.result(timeout=4)
         self.assertEqual(code, 502)
@@ -192,7 +192,7 @@ class RetryHTTP(unittest.TestCase):
 
     def test_retry_after_beyond_budget_does_not_send(self):
         self.http.up.reply = UNAVAILABLE
-        with patch("proxy.retry_delay", return_value=180):
+        with patch("ocs_proxy.proxy.retry_delay", return_value=180):
             code, body = self.http.call(body=picture_question("chat"))
         self.assertEqual(code, 503)
         self.assertEqual(len(self.http.up.received), 1)
@@ -202,7 +202,7 @@ class RetryHTTP(unittest.TestCase):
         waiting = Event()
         self.http.up.reply = UNAVAILABLE
         self.http.proxy.server.report = lambda line: waiting.set() if "秒后" in line else None
-        with patch("proxy.retry_delay", return_value=3), ThreadPoolExecutor(1) as pool:
+        with patch("ocs_proxy.proxy.retry_delay", return_value=3), ThreadPoolExecutor(1) as pool:
             future = pool.submit(self.http.call, body=picture_question("chat"))
             self.assertTrue(waiting.wait(2))
             self.http.proxy.stop()
@@ -218,7 +218,7 @@ class RetryHTTP(unittest.TestCase):
             if (conn.host, conn.port) == self.http.up.server_address and self.http.up.received:
                 raise ConnectionResetError(PRIVATE)
             return original(conn)
-        with patch.object(http.client.HTTPConnection, "connect", fail_second), patch("proxy.retry_delay", return_value=0):
+        with patch.object(http.client.HTTPConnection, "connect", fail_second), patch("ocs_proxy.proxy.retry_delay", return_value=0):
             code, body = self.http.call(body=picture_question("chat"))
         self.assertEqual(code, 502)
         report = self.one_report(body, code, None, retried=True)
@@ -251,7 +251,7 @@ class RetryPolicy(unittest.TestCase):
             self.assertFalse(transient(error))
 
     def test_backoff_and_retry_after(self):
-        with patch("ocs_retry.random.uniform", return_value=0), patch("ocs_retry.time.time", return_value=5000):
+        with patch("ocs_proxy.transport.random.uniform", return_value=0), patch("ocs_proxy.transport.time.time", return_value=5000):
             self.assertEqual([retry_delay(n) for n in range(1, 6)], [0.5, 1, 2, 4, 5])
             self.assertEqual(retry_delay(1, "5"), 5)
             self.assertEqual(retry_delay(2, formatdate(5020, usegmt=True)), 20)

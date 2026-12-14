@@ -4,14 +4,16 @@ import gc
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
+import time
 import tkinter as tk
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from settings import Settings, load, save
+from ocs_proxy.settings import Settings, load, save
 from test_log_window import example
-from ui import App
+from ocs_proxy.ui import App
 
 
 @unittest.skipUnless(sys.platform == "win32", "配置持久化使用 Windows DPAPI")
@@ -20,10 +22,10 @@ class LocalHistoryWindowTests(unittest.TestCase):
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.path = self.home / "settings.dpapi"
         save(Settings(log_directory=str(self.home / "临时历史")), self.path)
-        self.enterContext(patch("ui.save", side_effect=lambda config: save(config, self.path)))
-        self.errors = self.enterContext(patch("ui.messagebox.showerror"))
-        self.confirm = self.enterContext(patch("log_window.messagebox.askyesno", return_value=False))
-        self.folder = self.enterContext(patch("log_window.filedialog.askdirectory", return_value=""))
+        self.enterContext(patch("ocs_proxy.ui.save", side_effect=lambda config: save(config, self.path)))
+        self.errors = self.enterContext(patch("ocs_proxy.ui.messagebox.showerror"))
+        self.confirm = self.enterContext(patch("ocs_proxy.ui_history.messagebox.askyesno", return_value=False))
+        self.folder = self.enterContext(patch("ocs_proxy.ui_history.filedialog.askdirectory", return_value=""))
         self.report = replace(example(), answer="模型原始回答\n选 A", ocs_answer="A")
         self.app = self.win = None
         self.addCleanup(self._stop)
@@ -33,6 +35,7 @@ class LocalHistoryWindowTests(unittest.TestCase):
         if self.app is not None:
             root = self.app.root
             self.app.journal.close()
+            self.app.usage.close()
             self.win.destroy()
             for timer in root.tk.call("after", "info"):
                 root.after_cancel(timer)
@@ -55,19 +58,30 @@ class LocalHistoryWindowTests(unittest.TestCase):
         self.app.logs()
         self.win = self.app.log_window
         self.win.withdraw()
-        root.update_idletasks()
+        self._settle()
+
+    def _wait_for(self, done):
+        deadline = time.monotonic() + 5
+        while not done():
+            self.assertLess(time.monotonic(), deadline, "历史读取超时")
+            self.app.root.update()
+            time.sleep(.005)
+        self.app.root.update_idletasks()
+
+    def _settle(self):
+        self._wait_for(lambda: not self.win.history_busy)
 
     def _finish(self):
         self.assertTrue(self.win._action.result(timeout=10), self.app.journal.error)
         self.win._refresh()
         self.win._messages()
         self.win._status()
-        self.app.root.update_idletasks()
+        self._settle()
 
     def _select(self, combo, index):
         combo.current(index)
         combo.event_generate("<<ComboboxSelected>>")
-        self.app.root.update_idletasks()
+        self._settle()
 
     def _text(self):
         return self.win.view.text.get("1.0", "end-1c")
@@ -104,6 +118,7 @@ class LocalHistoryWindowTests(unittest.TestCase):
         self.assertEqual(self.win.rows.get_children(), ("1",))
         self.assertIn("连接中断", self._text())
         self.win.query.set("模型原始回答")
+        self._settle()
         self.assertIsNone(self.win.current)
         self.assertFalse(self.win.view._slots)
         self._select(self.win.filter, 0)
@@ -164,6 +179,7 @@ class LocalHistoryWindowTests(unittest.TestCase):
             z.extract("ocs-history.sqlite3", unpacked)
         self.folder.return_value = str(unpacked)
         self.win.folder_button.invoke()
+        self._settle()
         self.assertTrue(self.win.local)
         self.assertEqual(self.win.total, 1)
         self.assertEqual(self.win.view._slots[0][0], self.report.images[0])
@@ -177,11 +193,151 @@ class LocalHistoryWindowTests(unittest.TestCase):
         self.assertEqual(self.win.current, 101)
         self.assertEqual(len(self.win.rows.get_children()), 100)
         self.win.next.invoke()
+        self._settle()
         self.assertEqual(self.win.rows.get_children(), ("1",))
         self.win.pages.select(1)
         self.win.pages.event_generate("<<NotebookTabChanged>>")
         self.win.next.invoke()
+        self._settle()
         self.assertEqual(self.win.activity.get("1.0", "end-1c"), "运行记录 0")
         self.win.prev.invoke()
+        self._settle()
         self.assertEqual(self.win.activity.get("1.0", "end-1c").splitlines()[-1], "运行记录 200")
         self.assertEqual(self.win.current, 1)
+
+    def test_debounce_and_late_query_cannot_overwrite_new_results(self):
+        archive = self.app.journal.archive
+        archive.save([("one", replace(self.report, question="第一题")),
+                      ("two", replace(self.report, question="第二题"))], [])
+        self._select(self.win.scope, 1)
+        started, release = Event(), Event()
+        calls, fetch = [], archive.list_reports
+
+        def slow(query, *args, **kwargs):
+            calls.append((query, get_ident()))
+            if query == "第一题":
+                started.set()
+                release.wait(4)
+            return fetch(query, *args, **kwargs)
+
+        with patch.object(archive, "list_reports", slow):
+            try:
+                for text in ("第", "第一", "第一题"):
+                    self.win.query.set(text)
+                self.assertEqual(calls, [])
+                self._wait_for(started.is_set)
+                old = self.win._reads["reports"]
+                self.win.query.set("第二题")
+                self._settle()
+                self.assertFalse(old.done())
+                self.assertEqual([q for q, _ in calls], ["第一题", "第二题"])
+                self.assertTrue(all(t != get_ident() for _, t in calls))
+            finally:
+                release.set()
+            old.result(timeout=3)
+            self.app.root.update()
+            self.assertEqual(self.win.rows.get_children(), ("2",))
+            self.assertIn("第二题", self._text())
+
+    def test_late_picture_cannot_replace_new_selection_or_another_folder(self):
+        archive = self.app.journal.archive
+        archive.save([("one", replace(self.report, question="延迟题")),
+                      ("two", replace(self.report, question="当前题"))], [])
+        other = type(archive)(self.home / "另一目录")
+        other.save([("one", replace(self.report, question="另一目录的同编号题", images=()))], [])
+        self._select(self.win.scope, 1)
+        started, release = Event(), Event()
+        fetch, threads = archive.get, []
+
+        def slow(number):
+            threads.append(get_ident())
+            if number == 1:
+                started.set()
+                release.wait(4)
+            return fetch(number)
+
+        with patch.object(archive, "get", slow):
+            try:
+                self.win.rows.selection_set("1")
+                self.win._select()
+                self.assertTrue(started.wait(2))
+                old = self.win._reads["detail"]
+                self.assertTrue(self.win.export_button.instate(["disabled"]))
+                self.assertFalse(self.win.view._slots)
+                self.win.rows.selection_set("2")
+                self.win._select()
+                self._settle()
+                self.assertTrue(self.win.export_button.instate(["!disabled"]))
+                self.assertIn("当前题", self._text())
+                self.folder.return_value = str(other.path.parent)
+                self.win.folder_button.invoke()
+                self._settle()
+                self.assertEqual(self.win.current, 1)
+                self.assertFalse(old.done())
+                self.assertTrue(all(t != get_ident() for t in threads))
+            finally:
+                release.set()
+            old.result(timeout=3)
+            self.app.root.update()
+            self.assertIn("另一目录的同编号题", self._text())
+            self.assertFalse(self.win.view._slots)
+            self.assertEqual(self.win._report(1), other.get(1))
+
+    def test_clear_and_close_cancel_pending_reads(self):
+        archive = self.app.journal.archive
+        archive.save([("one", self.report)], [("line", "一条记录")])
+        started, release = Event(), Event()
+        fetch, threads = archive.list_messages, []
+
+        def slow(*args, **kwargs):
+            result = fetch(*args, **kwargs)
+            threads.append(get_ident())
+            if len(threads) == 1:
+                started.set()
+                release.wait(4)
+            return result
+
+        with patch.object(archive, "list_messages", slow):
+            try:
+                self.win.scope.current(1)
+                self.win._switch()
+                self.assertTrue(started.wait(2))
+                old = self.win._reads["messages"]
+                self.confirm.return_value = True
+                self.win.clear_logs("local")
+                self._finish()
+                self.assertFalse(old.done())
+                self.assertTrue(all(t != get_ident() for t in threads))
+                self.assertEqual(self.win.msg_total, 0)
+                self.assertFalse(self.win.rows.get_children())
+                self.win.query.set("尚未执行的搜索")
+                self._stop()
+            finally:
+                release.set()
+            old.result(timeout=3)
+
+    def test_read_error_hides_content_and_recovers_after_filter_or_selection_change(self):
+        archive = self.app.journal.archive
+        archive.save([("one", replace(self.report, question="第一题")),
+                      ("two", replace(self.report, question="第二题"))], [])
+        with patch.object(archive, "list_reports", side_effect=OSError("private-path")):
+            self._select(self.win.scope, 1)
+            self.assertIn("无法读取", self.win.status["text"])
+            self.assertNotIn("private-path", self.win.status["text"])
+            self.assertFalse(self.win._report(self.win.current))
+        self._select(self.win.filter, 1)
+        self.assertIn("第二题", self._text())
+        self.assertNotIn("无法读取", self.win.status["text"])
+        with patch.object(archive, "get", side_effect=ValueError("private-content")):
+            self.win.rows.selection_set("1")
+            self.win._select()
+            self._settle()
+            self.assertIn("读取该题失败", self.win.status["text"])
+            self.assertNotIn("private-content", self.win.status["text"])
+            self.assertFalse(self._text())
+            self.assertTrue(self.win.export_button.instate(["disabled"]))
+        self.win.rows.selection_set("2")
+        self.win._select()
+        self._settle()
+        self.assertNotIn("读取该题失败", self.win.status["text"])
+        self.assertIn("第二题", self._text())

@@ -1,8 +1,8 @@
 import json
 import unittest
 
-from ocs_request import default_body, format_reply, make_request, validate_template
-from settings import Provider, PROTOCOLS
+from ocs_proxy.questions import default_body, format_reply, make_request, validate_template
+from ocs_proxy.settings import Provider, PROTOCOLS
 
 SAMPLE = {
     "messages": [

@@ -10,8 +10,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-import usage_store
-from usage_store import Usage, UsageStore
+from ocs_proxy import usage as usage_store
+from ocs_proxy.usage import Usage, UsageStore
 
 
 class UsageStoreTests(unittest.TestCase):
@@ -59,7 +59,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_retention_inclusive_filter_and_disk_cleanup(self):
         now = self.sample.started
-        with patch("usage_store.time.time", return_value=now):
+        with patch("ocs_proxy.usage.time.time", return_value=now):
             self.store.record(replace(self.sample, started=now - 30*86400 - 1))
             edge = replace(self.sample, started=now - 30*86400)
             self.store.record(self.sample)
@@ -69,7 +69,7 @@ class UsageStoreTests(unittest.TestCase):
             version = self.store.version
             self.assertEqual(self.rows(now+1), [])
             self.assertEqual(self.store.version, version)
-        with patch("usage_store.time.time", return_value=now+1):
+        with patch("ocs_proxy.usage.time.time", return_value=now+1):
             self.assertEqual(self.rows(), [self.sample])
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM usage").fetchone(), (1,))
@@ -103,7 +103,7 @@ class UsageStoreTests(unittest.TestCase):
             return execute(path, action, value)
 
         other = self.home / "other"
-        with patch("usage_store._execute", side_effect=paused):
+        with patch("ocs_proxy.usage._execute", side_effect=paused):
             try:
                 self.store.record(self.sample)
                 self.assertTrue(started.wait(2))

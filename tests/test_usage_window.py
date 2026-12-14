@@ -10,10 +10,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from campus_ui import configure
-from usage_store import Usage, UsageStore
-from usage_summary import summarize
-from usage_window import UsageWindow, _metric
+from ocs_proxy.ui_controls import configure
+from ocs_proxy.usage import Usage, UsageStore, summarize
+from ocs_proxy.ui_usage import UsageWindow, _metric
 
 
 class SummaryTests(unittest.TestCase):
@@ -130,10 +129,10 @@ class UsageWindowTests(unittest.TestCase):
         win.period.event_generate("<<ComboboxSelected>>")
         self._wait(lambda: len(win.summary.buckets) == 7)
         self.assertEqual(len(win.rows), 2)
-        with patch("usage_window.messagebox.askyesno", return_value=False):
+        with patch("ocs_proxy.ui_usage.messagebox.askyesno", return_value=False):
             win.clear_btn.invoke()
             self.assertIsNone(win.clearing)
-        with patch("usage_window.messagebox.askyesno", return_value=True):
+        with patch("ocs_proxy.ui_usage.messagebox.askyesno", return_value=True):
             win.clear_btn.invoke()
             self._wait(lambda: not win.rows)
         self.assertEqual(win.metrics[0]["text"], "—")
@@ -151,7 +150,7 @@ class UsageWindowTests(unittest.TestCase):
         self.assertEqual(len(win.tree.get_children()), 100)
         self.assertTrue(win.tree.bbox(win.tree.get_children()[0]))
         win.tree.focus(win.tree.get_children()[0])
-        with patch("usage_window.messagebox.showinfo") as info:
+        with patch("ocs_proxy.ui_usage.messagebox.showinfo") as info:
             win._details(SimpleNamespace(keysym="Return"))
             self.assertIn("模型　m", info.call_args.args[1])
         win.next.invoke()

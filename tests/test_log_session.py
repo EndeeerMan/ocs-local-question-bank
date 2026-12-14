@@ -7,8 +7,8 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from log_session import LogSession
-from settings import Settings
+from ocs_proxy.history import LogSession
+from ocs_proxy.settings import Settings
 from test_log_window import example
 
 
@@ -30,6 +30,49 @@ class LogSessionTests(unittest.TestCase):
             self.assertTrue(log.clear_local().result(timeout=5))
             self.assertEqual(list(log.history), ["仅在内存"])
         self.assertFalse(self.config.history_folder.exists())
+
+    def test_capacity_warning_by_count_and_size_and_saved_prefix(self):
+        for by_size in (False, True):
+            config = replace(self.config, log_directory=str(self.root / str(by_size)))
+            with self.subTest(by_size=by_size), closing(LogSession(config)) as log:
+                if by_size:
+                    log.reports.budget = 5 * self.report.size
+                else:
+                    log.reports.limit = 5
+                for _ in range(3):
+                    log.record_question(self.report)
+                self.assertFalse(log.capacity_warning())
+                log.record_question(self.report)
+                self.assertIn("保存本次", log.capacity_warning())
+                self.assertEqual(log.evicted_questions, 0)
+                self.assertFalse(log.archive.path.exists())
+                self.assertTrue(log.save().result(timeout=5))
+                self.assertFalse(log.capacity_warning())
+                log.record_question(self.report)
+                log.record_question(self.report)
+                self.assertEqual(log.evicted_questions, 1)
+                self.assertFalse(log.capacity_warning())
+                log.record_question(self.report)
+                log.record_question(self.report)
+                self.assertTrue(log.capacity_warning())
+                log.configure(replace(config, auto_save_logs=True))
+                self.assertFalse(log.capacity_warning())
+                log.configure(config)
+                self.assertTrue(log.capacity_warning())
+                log.clear_memory()
+                self.assertFalse(log.capacity_warning())
+                self.assertEqual(log.evicted_questions, 0)
+
+    def test_one_large_question_can_displace_multiple_reports(self):
+        with closing(LogSession(self.config)) as log:
+            log.reports.budget = 4 * self.report.size
+            for _ in range(3):
+                log.record_question(self.report)
+            log.record_question(replace(self.report, question="x" * (6 * self.report.size)))
+            self.assertEqual(log.evicted_questions, 3)
+            self.assertTrue(log.capacity_warning())
+            self.assertEqual(log.unsaved_questions(), 1)
+            self.assertFalse(log.archive.path.exists())
 
     def test_unsaved_prompt_counts_only_current_directory(self):
         with closing(LogSession(self.config)) as log:
