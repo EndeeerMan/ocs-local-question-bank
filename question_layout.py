@@ -1,0 +1,138 @@
+"""按 OCS 题干和选项中的占位符标注图文，不根据附件序号推测选项。"""
+import re
+from string import ascii_uppercase
+
+from ocs_content import text_part
+
+_IMAGE = re.compile(r"\[图片[1-9]\d*\]")
+_BLANK = re.compile(r"(?<![a-zA-Z0-9_])_{2,}(?![a-zA-Z0-9_])|＿{2,}|（[ \t　]*）|(?<![a-zA-Z0-9_])\([ \t　]*\)|【[ \t　]*】")
+_CHOICES = {"single": "单选题", "单选": "单选题", "单选题": "单选题",
+            "multiple": "多选题", "多选": "多选题", "多选题": "多选题"}
+_SHORT_TYPES = {"short_answer", "shortanswer", "short-answer", "essay", "简答", "简答题", "问答题", "论述题"}
+_FILL_TYPES = {"fill_blank", "fill_in_blank", "填空", "填空题"}
+_SHORT_TASK = re.compile(r"简答题|问答题|论述题|名词解释|简述|简要(?:说明|回答|分析)|试述|论述|阐述|"
+                         r"为什么|请(?:说明|分析|描述|解释|举例|谈谈)|谈谈|试分析|如何理解")
+_PREFIX = re.compile(r"^(?:[（(]\s*)?([A-Z])(?:\s*[.．、:：)）]\s*|\s+)")
+_FULL_WIDTH = str.maketrans("ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ", ascii_uppercase)
+
+
+def _options(raw):
+    """OCS 默认每行一个选项。若已有连续字母标签，保留各标签下的续行。"""
+    lines = [s.strip() for s in raw.splitlines() if s.strip()]
+    labels = [_PREFIX.match(line.translate(_FULL_WIDTH)) for line in lines]
+    letters = "".join(m[1] for m in labels if m)
+    if len(letters) > 1 and labels[0] and ascii_uppercase.startswith(letters):
+        choices = []
+        for line, label in zip(lines, labels):
+            if label:
+                choices.append(line[label.end():])
+            else:
+                choices[-1] += "\n" + line
+        return choices
+    # 无连续标签时不能把英文句首的冠词 A 当作选项字母删除。
+    return lines
+
+
+def _kind(kind, title, options, hint):
+    if kind in _CHOICES:
+        return _CHOICES[kind]
+    if kind in _SHORT_TYPES:
+        return "简答题"
+    if kind in _FILL_TYPES:
+        return "填空题"
+    if kind not in ("completion", "unknown", "") or (kind != "completion" and options):
+        return None
+    # 超星把填空、简答等都传为 completion，图片题中可能一个文字空位也没有。
+    if (hint and hint > 1) or "填空题" in title or _BLANK.search(title):
+        return "填空题"
+    if _SHORT_TASK.search(title):
+        return "简答题"
+    if hint:
+        return "填空题"
+    return "填空或简答题" if kind == "completion" else None
+
+
+def _label_images(content, owners, target):
+    # 旧版纯附件请求没有在图片前重复标签时，仅在数量和编号完全吻合时补上。
+    if len(content) > 1 and all("text" not in p for p in content[1:]):
+        markers = [f"[图片{i}]" for i in range(1, len(content))]
+        if set(markers) == owners.keys():
+            content[1:] = [part for label, pic in zip(markers, content[1:]) for part in (text_part(label, target), pic)]
+    # 下载失败后原标签可能仍在，绝不能把下一张图顺移到这个编号。
+    for i in range(1, len(content)):
+        part = content[i]
+        marker = part.get("text", "").strip()
+        if not _IMAGE.fullmatch(marker):
+            continue
+        label = "、".join(owners.get(marker, ())) or "附图"
+        if i + 1 >= len(content) or "text" in content[i + 1]:
+            part["text"] = f"{label} {marker}（未能加载）"
+        else:
+            part["text"] = f"{label} {marker}"
+
+
+def layout_question(fields, content, hint, target):
+    """原变量留给自定义模板，只改发往上游的用户图文。返回是否按数组回填及预计项数。"""
+    kind = fields["type"].strip().lower()
+    title, options = fields["title"].strip(), fields["options"].strip()
+    if type(hint) is not int or not 1 <= hint <= 100:
+        hint = None
+    name = _kind(kind, title, options, hint)
+    fields["blank_count"] = "未提供"
+    if name is None:
+        return False, None
+
+    owners = {}
+
+    def record(text, owner):
+        for match in _IMAGE.finditer(text):
+            roles = owners.setdefault(match[0], [])
+            if owner not in roles:
+                roles.append(owner)
+
+    record(title, "题干")
+    count = None
+    lines = [f"【{name}】", f"题干  {title}"]
+    choice = kind in _CHOICES
+    if choice and options:
+        items = _options(options)
+        lines.extend(["", "选项"])
+        if 1 < len(items) <= len(ascii_uppercase):
+            for letter, item in zip(ascii_uppercase, items):
+                record(item, f"选项 {letter}")
+                lines.append(f"{letter}. {item}")
+        else:
+            # 缺少可用的选项分界时保留原文，不能按图片数量硬拆。
+            record(options, "选项")
+            lines.append(options)
+    elif options:
+        record(options, "补充材料")
+        lines.append(f"补充材料  {options}")
+
+    if name == "填空题":
+        markers = sum(1 for _ in _BLANK.finditer(title))
+        count = hint or markers or None
+        if count:
+            fields["blank_count"] = str(count)
+        if markers and (not hint or hint == markers):
+            numbers = iter(range(1, markers + 1))
+            lines[1] = "题干  " + _BLANK.sub(lambda m: f"{m[0]}〔第{next(numbers)}空〕", title)
+        if hint:
+            lines.append(f"答题框共 {hint} 个。")
+        elif count:
+            lines.append(f"文字中有 {count} 处空位标记，请结合图片核对实际空数。")
+        lines.append("按题面顺序作答，每空一项，保留重复答案。图片编号不代表空号。")
+    elif name == "简答题":
+        count = 1
+        lines.append("结合题干和附图完整作答。分点和段落都属于同一个答案。")
+    elif name == "填空或简答题":
+        lines.append("结合题干和图片判断题型。填空按顺序每空一项，简答将完整回答放在同一项中。")
+
+    text = "\n".join(lines)
+    if "text" in content[0]:
+        content[0]["text"] = text
+    else:
+        # 只有图片的旧请求也保留原始图片块。
+        content.insert(0, text_part(text, target))
+    _label_images(content, owners, target)
+    return not choice, count

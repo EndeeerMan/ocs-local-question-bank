@@ -1,0 +1,177 @@
+import base64
+import io
+import struct
+import tkinter as tk
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import report_view as view
+
+
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def picture(label="题干 [图片1]", data=PNG, mime="image/png"):
+    return SimpleNamespace(label=label, data=data, mime=mime)
+
+
+def report(*images, error=""):
+    return SimpleNamespace(question="题干\n选项一\n选项二", answer="甲\r\n乙",
+                           ocs_answer='["甲","乙"]', error=error, images=images)
+
+
+class SafeImageTests(unittest.TestCase):
+    def test_extreme_dimensions_rejected_before_tk(self):
+        with patch.object(view, "Image", None), patch.object(view.tk, "PhotoImage") as create:
+            for w, h in ((0, 1), (20000, 1), (5000, 5000)):
+                data = PNG[:16] + struct.pack(">II", w, h) + PNG[24:]
+                with self.assertRaises(view.PreviewError):
+                    view._photo(None, picture(data=data))
+            create.assert_not_called()
+        with self.assertRaises(view.PreviewError):
+            view._check_size(2000, 2000, 2)
+
+    def test_decode_failure_has_no_raw_data(self):
+        for data in (b"", b"private-image-content", b"GIF89a"):
+            with self.assertRaises(view.PreviewError) as error:
+                view._photo(None, picture(data=data))
+            self.assertNotIn("private", str(error.exception))
+
+
+class QuestionViewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.root = tk.Tk()
+        except tk.TclError as exc:
+            raise unittest.SkipTest("没有可用的 Tk 显示环境") from exc
+        cls.root.withdraw()
+        cls.addClassCleanup(cls.root.destroy)
+
+    def setUp(self):
+        self.viewer = view.QuestionView(self.root)
+        self.addCleanup(self.viewer.destroy)
+
+    def _resize(self, *widths):
+        # 保留真实的 Tk 排队和取消机制，用空闲回调代替等待 150ms。
+        schedule = self.viewer.after
+        with patch.object(self.viewer, "after", side_effect=lambda _, *args: schedule("idle", *args)):
+            for width in widths:
+                self.viewer._resize(SimpleNamespace(width=width))
+            self.root.update_idletasks()
+
+    def test_resize_keeps_native_image_and_caps_width(self):
+        panel = self.viewer
+        panel.show(report(picture()))
+        first = panel._pending
+        panel._resize(SimpleNamespace(width=1))
+        self.assertEqual(panel._pending, first)
+        self.root.update_idletasks()
+        photo = panel._slots[0][1].photo
+        self.assertIsNotNone(photo)
+        with patch.object(view, "_photo", wraps=view._photo) as decode:
+            self._resize(360)
+            self._resize(932)
+            panel._resize(SimpleNamespace(width=1100))
+            self.assertIsNone(panel._pending)
+            decode.assert_not_called()
+        self.assertIs(panel._slots[0][1].photo, photo)
+
+    @patch.object(view, "Image", None)
+    def test_resize_reuses_same_bounds_but_replaces_subsampled_photo(self):
+        source = tk.PhotoImage(master=self.root, width=66, height=8)
+        data = self.root.tk.call(source, "data", "-format", "png")
+        panel = self.viewer
+        self._resize(64)
+        panel.show(report(picture(data=data)))
+        self.root.update_idletasks()
+        slot = panel._slots[0][1]
+        self.assertEqual(slot.photo.width(), 22)
+        with patch.object(view, "_photo", wraps=view._photo) as decode:
+            self._resize(80, 64)
+            decode.assert_not_called()
+            self._resize(65)
+            self.assertEqual(slot.photo.width(), 33)
+            self._resize(100)
+            self.assertEqual(slot.photo.width(), 66)
+            self._resize(350)
+            self.assertEqual(decode.call_count, 2)
+
+    def test_failed_slot_retries_and_report_switch_cancels_resize(self):
+        panel = self.viewer
+        panel.show(report(picture()))
+        with patch.object(view, "_photo", side_effect=view.PreviewError("暂时失败")):
+            self.root.update_idletasks()
+        slot = panel._slots[0][1]
+        self.assertIsNone(slot.photo)
+        self._resize(480)
+        self.assertIsNotNone(slot.photo)
+        panel._resize(SimpleNamespace(width=720))
+        pending = panel._pending
+        self.assertIsNotNone(pending)
+        panel.show(report(picture("新图")))
+        self.assertNotIn(pending, self.root.tk.call("after", "info"))
+        self.root.update_idletasks()
+        self.assertTrue(panel._slots[0][1].photo)
+        self.assertFalse(slot.winfo_exists())
+        self.assertIsNone(panel._pending)
+
+    def test_readonly_order_and_clear(self):
+        panel = self.viewer
+        panel.show(report(picture(), picture("选项 B [图片2]"), error="请求中断"))
+        self.root.update_idletasks()
+        text = panel.text.get("1.0", "end-1c")
+        fields = ["题干\n选项一\n选项二", "模型原文", "甲\n乙", "返回给 OCS 的答案",
+                  '["甲","乙"]', "请求中断", "题干 [图片1]", "选项 B [图片2]"]
+        positions = [text.index(value) for value in fields]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(panel.text["state"], "disabled")
+        self.assertTrue(all(slot.photo for _, slot in panel._slots))
+        panel.show(None)
+        self.assertEqual(panel.text.get("1.0", "end-1c"), "")
+        self.assertFalse(panel.text.window_names())
+        self.assertFalse(panel._slots)
+
+    def test_switch_during_load_bad_image_then_good(self):
+        panel = self.viewer
+        panel.show(report(picture("旧数据")))
+        panel.show(report(picture("选项 A", b"bad"), picture("选项 B")))
+        self.root.update_idletasks()
+        self.assertNotIn("旧数据", panel.text.get("1.0", "end-1c"))
+        self.assertFalse(panel._slots[0][1].photo)
+        self.assertTrue(panel._slots[1][1].photo)
+        self.assertIsNone(panel._pending)
+
+    @patch.object(view, "Image", None)
+    def test_tk_png_gif_and_zoom_without_pillow(self):
+        gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+        for sample in (picture(), picture(data=gif, mime="image/gif")):
+            photo = view._photo(self.viewer, sample, zoom=2)
+            self.assertEqual((photo.width(), photo.height()), (2, 2))
+
+    def test_clearing_closes_zoom_and_restores_grab(self):
+        class HiddenWindow(tk.Toplevel):
+            def __init__(self, *args, **kw):
+                super().__init__(*args, **kw)
+                self.withdraw()
+
+        self.root.grab_set()
+        self.addCleanup(self.root.grab_release)
+        with patch.object(view.tk, "Toplevel", HiddenWindow):
+            self.viewer._open(picture())
+            self.assertIsInstance(self.viewer.grab_current(), HiddenWindow)
+            self.viewer.show(None)
+            self.assertIs(self.root.grab_current(), self.root)
+
+    @unittest.skipUnless(view.Image, "需要 Pillow")
+    def test_adaptive_jpeg_thumbnail_and_original(self):
+        buf = io.BytesIO()
+        with view.Image.new("RGB", (1024, 512)) as img:
+            img.save(buf, "JPEG")
+        sample = picture(data=buf.getvalue(), mime="image/jpeg")
+        for bounds, zoom, size in (((360, 340), 1, (360, 180)), (None, 1, (1024, 512)), (None, 2, (2048, 1024))):
+            photo = view._photo(self.viewer, sample, bounds, zoom)
+            self.assertEqual((photo.width(), photo.height()), size)

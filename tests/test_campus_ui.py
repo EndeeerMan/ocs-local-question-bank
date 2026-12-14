@@ -1,0 +1,338 @@
+"""使用临时目录和不可见的 Tk 窗口验证桌面布局，不走真实配置或代理。"""
+import ctypes
+import gc
+import json
+import sys
+import threading
+import time
+import tkinter as tk
+import unittest
+from dataclasses import replace
+from tempfile import TemporaryDirectory
+from tkinter import ttk
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from campus_ui import ResizeHost, _GuiThreadInfo, _in_size_move
+from log_bundle import export_bundle
+from ocs_template import build_template
+from provider_list import endpoint_label
+from report_html import render_html
+from settings import Provider, Settings
+from test_log_window import example
+from ui import App
+
+
+def children(parent, kind):
+    for child in parent.winfo_children():
+        if isinstance(child, kind):
+            yield child
+        yield from children(child, kind)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 桌面布局")
+class CampusWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(gc.collect)
+        self.root = root = tk.Tk()
+        root.withdraw()
+        root.attributes("-alpha", 0)
+        self.addCleanup(root.destroy)
+        self.enterContext(patch.object(tk.Misc, "winfo_screenwidth", return_value=1366))
+        self.enterContext(patch.object(tk.Misc, "winfo_screenheight", return_value=768))
+        root.tk.call("tk", "scaling", 2.0)  # 144 DPI
+        providers = [Provider(name="主服务商", model="vision", key="fake"),
+                     Provider(name="备用服务商", model="backup", key="fake2")]
+        folder = self.enterContext(TemporaryDirectory())
+        self.app = App(root, Settings(providers, log_directory=folder))
+        self.addCleanup(self.app.journal.close)
+        self.addCleanup(self.app.usage.close)
+        self.save = self.enterContext(patch("ui.save"))
+        root.deiconify()
+        root.update()
+
+    def tearDown(self):
+        self.root.update_idletasks()
+        for timer in self.root.tk.call("after", "info"):
+            self.root.after_cancel(timer)
+
+    def _wait(self, ms):
+        ready = tk.BooleanVar(self.root)
+        self.root.after(ms, ready.set, True)
+        self.root.wait_variable(ready)
+        self.root.update_idletasks()
+
+    def _settle(self, host):
+        deadline = time.monotonic() + 2
+        while host._job is not None:
+            self.assertLess(time.monotonic(), deadline, "窗口结束拖动后未恢复布局")
+            self._wait(10)
+
+    def test_name_on_windows_template_and_reports(self):
+        name = "OCS本地题库"
+        self.assertEqual(self.root.title(), name)
+        self.assertIn(name, [w["text"] for w in children(self.root, tk.Label)])
+        self.app.logs()
+        win = self.app.log_window
+        win.withdraw()
+        self.root.update_idletasks()
+        self.assertIn(name, win.title())
+        win.destroy()
+        self.assertEqual(json.loads(build_template(8000, ""))[0]["name"], name)
+        report = example()
+        self.assertIn(f"<strong>{name}</strong>", render_html(report))
+        archive = self.app.journal.archive
+        archive.save([("test", report)], [])
+        with ZipFile(export_bundle(archive, archive.path.parent)) as bundle:
+            self.assertIn(name, bundle.read("index.html").decode())
+
+    def test_edit_and_activation_are_distinct(self):
+        app = self.app
+        self.assertFalse(app.editor.winfo_ismapped())
+        self.assertEqual(list(app.cards.rows), [0, 1])
+        self.assertIn("使用中", [w["text"] for w in children(app.cards.rows[0], tk.Label)])
+        app.edit_provider(0)
+        app.toggle_key()
+        app.back()
+        controls = {w["text"]: w for w in children(app.cards.rows[1], ttk.Button)}
+        controls["编辑服务商"].invoke()
+        self.root.update()
+        self.assertEqual((app.index, app.config.active), (1, 0))
+        self.assertTrue(app.editor.winfo_ismapped())
+        self.assertEqual(app.key_entry["show"], "●")
+        self.assertTrue(app.ocs_label.winfo_ismapped())
+        self.save.assert_not_called()
+        app.back()
+        controls["启用此服务商"].invoke()
+        self.root.update()
+        self.assertEqual(app.config.active, 1)
+        self.assertFalse(app.ocs_label.winfo_ismapped())
+        self.assertIn("备用服务商", app.current_name["text"])
+        self.assertNotIn("启用此服务商", [w["text"] for w in children(app.cards.rows[1], ttk.Button)])
+        self.assertIsNone(app.proxy.server)
+        self.save.assert_called_once()
+
+    def test_cancel_discard_restores_selection_and_draft(self):
+        app = self.app
+        app.edit_provider(0)
+        app.name.set("尚未保存")
+        with patch("ui.messagebox.askyesno", return_value=False) as ask:
+            app.back()
+            self.root.update()
+        ask.assert_called_once()
+        self.assertEqual(app.index, 0)
+        self.assertTrue(app.editing)
+        self.assertEqual(app.name.get(), "尚未保存")
+        self.save.assert_not_called()
+
+    def test_search_uses_original_indexes_and_hides_private_paths(self):
+        app = self.app
+        app.open_search()
+        app.cards.query.set("BACKUP")
+        self.root.update()
+        self.assertEqual(list(app.cards.rows), [1])
+        for w in children(app.cards.rows[1], ttk.Button):
+            if w["text"] == "启用此服务商":
+                w.invoke()
+                break
+        self.assertEqual(app.config.active, 1)
+        app.cards.query.set("不存在")
+        self.root.update()
+        self.assertTrue(app.cards.empty.winfo_ismapped())
+        app.close_search()
+        self.assertEqual(len(app.cards.rows), 2)
+        self.assertEqual(endpoint_label("https://api.example:600/v1?token=secret"), "https://api.example:600/v1")
+        self.assertEqual(endpoint_label("https://api.example/secret/v1"), "https://api.example")
+
+    def test_save_inactive_restores_active_address_and_masks_key(self):
+        app = self.app
+        address = app.address.get()
+        app.edit_provider(1)
+        app.protocol.set("Google GenAI · Gemini")
+        app.toggle_key()
+        self.assertNotEqual(app.address.get(), address)
+        app.commit(False)
+        self.root.update()
+        self.assertFalse(app.editing)
+        self.assertEqual(app.config.active, 0)
+        self.assertEqual(app.config.providers[1].protocol, "genai")
+        self.assertEqual(app.address.get(), address)
+        self.assertTrue(app.ocs_active)
+        self.assertEqual(app.key_entry["show"], "●")
+        self.assertTrue(app.toggle_btn.winfo_ismapped())
+        self.save.assert_called_once()
+
+    def test_failed_save_keeps_editor_and_search_does_not_mutate_draft(self):
+        app = self.app
+        app.new()
+        app.name.set("未保存的新服务商")
+        app.key.set("example")
+        self.save.side_effect = OSError("locked")
+        with patch("ui.messagebox.showerror") as problem:
+            app.commit(False)
+        problem.assert_called_once()
+        app.open_search()
+        self.assertTrue(app.editing)
+        self.assertEqual(app.name.get(), "未保存的新服务商")
+        self.assertEqual(len(app.config.providers), 2)
+
+    def test_many_cards_scroll_and_filtered_delete_preserves_active(self):
+        app = self.app
+        providers = [replace(app.config.current, name=f"供应商 {i}") for i in range(18)]
+        app.config = replace(app.config, active=8, providers=providers)
+        app._select(8)
+        self.root.update()
+        self.assertTrue(app.cards.bar.winfo_ismapped())
+        app.cards.canvas.event_generate("<MouseWheel>", delta=-120)
+        self.root.update()
+        self.assertGreater(app.cards.canvas.yview()[0], 0)
+        app.open_search()
+        app.cards.query.set("供应商 4")
+        with patch("ui.messagebox.askyesno", return_value=True):
+            app.delete(4)
+        self.assertEqual(app.config.active, 7)
+        self.assertEqual(app.config.current.name, "供应商 8")
+        self.assertFalse(app.cards.rows)
+
+    def test_wheel_scrolls_compact_form_without_changing_provider(self):
+        app = self.app
+        app.edit_provider(0)
+        self.root.update()
+        before = app._provider()
+        self.assertLess(app.viewport.yview()[1], 1)
+        combos = list(children(app.viewport, ttk.Combobox))
+        self.assertEqual(len(combos), 3)
+        with patch("ui.messagebox.askyesno", return_value=False) as ask:
+            for combo in combos:
+                app.viewport.yview_moveto(0)
+                combo.event_generate("<MouseWheel>", delta=-120)
+                self.root.update()
+                self.assertGreater(app.viewport.yview()[0], 0)
+                self.assertEqual(app._provider(), before)
+        ask.assert_not_called()
+        app.viewport.yview_moveto(1)
+        app.back()
+        app.edit_provider(1)
+        self.root.update()
+        self.assertEqual(app.viewport.yview()[0], 0)
+        self.assertTrue(app.primary.winfo_ismapped())
+        self.assertTrue(app.address_entry.winfo_ismapped())
+
+    def test_resize_uses_latest_size_and_preserves_draft(self):
+        app, root = self.app, self.root
+        app.edit_provider(0)
+        app.model.set("尚未保存的模型")
+        draft = app._provider()
+        host = app.page.master
+        self.assertIsInstance(host, ResizeHost)
+        # 用两个同步通知检查任务合并，实际窗口尺寸要等 Windows 消息分发后才确定。
+        host.event_generate("<Configure>", width=1290, height=905)
+        pending = host._job
+        self.assertIsNotNone(pending)
+        host.event_generate("<Configure>", width=1290, height=661)
+        self.assertEqual(host._job, pending)
+        for height in (905, 780, 825, 661):
+            root.geometry(f"1290x{height}")
+            root.update()
+        self._settle(host)
+        self.assertIsNone(host._job)
+        self.assertEqual(app.page.winfo_width(), root.winfo_width())
+        self.assertEqual(app.page.winfo_height(), root.winfo_height())
+        self.assertEqual(app._provider(), draft)
+        self.assertEqual(app.index, 0)
+        self.assertTrue(app.primary.winfo_ismapped())
+        self.save.assert_not_called()
+
+    def test_drag_holds_layout_until_release_without_another_configure(self):
+        app, root = self.app, self.root
+        app.edit_provider(0)
+        host = app.page.master
+        self._settle(host)
+        original = host._size
+        app.model.set("拖动中保留草稿")
+        draft = app._provider()
+        with patch.object(app.page, "place", wraps=app.page.place) as place:
+            # 已经入队的普通调整也不能在系统拖动循环中触发整页排版。
+            host.event_generate("<Configure>", width=1280, height=820)
+            with patch("campus_ui._in_size_move", return_value=True) as dragging:
+                for size in ("1280x820", "1320x820", "1320x1020"):
+                    root.geometry(size)
+                    self._wait(45)
+                    self.assertEqual(host._size, original)
+                    self.assertIsNotNone(host._job)
+                dragging.assert_called_with(root)
+                place.assert_not_called()
+                dragging.return_value = False
+                self._settle(host)
+            place.assert_called_once()
+        self.assertEqual(host._size, (root.winfo_width(), root.winfo_height()))
+        self.assertEqual((app.page.winfo_width(), app.page.winfo_height()), host._size)
+        self.assertEqual(app.compact, root.winfo_height() < app.px(655))
+        self.assertEqual(app._provider(), draft)
+        self.save.assert_not_called()
+
+    def test_drag_only_matches_the_native_frame_of_the_resized_window(self):
+        self.app.logs()
+        win = self.app.log_window
+        win.attributes("-alpha", 0)
+        self.root.update()
+        frame = int(win.wm_frame(), 0)
+
+        def query(thread, output):
+            self.assertEqual(thread, threading.get_native_id())
+            info = ctypes.cast(output, ctypes.POINTER(_GuiThreadInfo)).contents
+            self.assertEqual(info.cbSize, ctypes.sizeof(_GuiThreadInfo))
+            info.flags, info.hwndMoveSize = 2, frame
+            return 1
+
+        with patch("campus_ui.ctypes.windll.user32.GetGUIThreadInfo", side_effect=query):
+            self.assertFalse(_in_size_move(self.root))
+            self.assertTrue(_in_size_move(win))
+        with patch("campus_ui.ctypes.windll.user32.GetGUIThreadInfo", return_value=0):
+            self.assertFalse(_in_size_move(win))
+        win.destroy()
+
+    def test_cancel_drag_restores_original_size_without_relayout(self):
+        host = self.app.page.master
+        self._settle(host)
+        width, height = host._size
+        with patch("campus_ui._in_size_move", return_value=True) as dragging, \
+                patch.object(host.content, "place", wraps=host.content.place) as place:
+            self.root.geometry(f"{width + 30}x{height + 70}")
+            self._wait(45)
+            self.assertIsNotNone(host._job)
+            self.root.geometry(f"{width}x{height}")
+            self._wait(45)
+            dragging.return_value = False
+            self._settle(host)
+            place.assert_not_called()
+        self.assertEqual((host.winfo_width(), host.winfo_height()), (width, height))
+
+    def test_close_log_cancels_queued_resize(self):
+        self.app.logs()
+        win = self.app.log_window
+        win.attributes("-alpha", 0)
+        self.root.update()
+        host = next(children(win, ResizeHost))
+        with patch("campus_ui._in_size_move", return_value=True) as dragging:
+            host.event_generate("<Configure>", width=host.winfo_width() + 4, height=host.winfo_height())
+            self._wait(45)
+            dragging.assert_called_with(win)
+            job = host._job
+            self.assertIsNotNone(job)
+            win.destroy()
+        self.assertNotIn(job, self.root.tk.call("after", "info"))
+
+    def test_dialog_actions_fit_at_150_percent(self):
+        for open_dialog in (self.app.local_settings, self.app.edit_model, self.app.edit_headers, self.app.edit_ocs):
+            with self.subTest(dialog=open_dialog.__name__):
+                open_dialog()
+                win = self.root.grab_current()
+                win.attributes("-alpha", 0)
+                self.root.update()
+                self.assertLessEqual(win.winfo_height(), 768 - self.app.px(90))
+                for button in children(win, ttk.Button):
+                    self.assertTrue(button.winfo_ismapped(), button["text"])
+                    self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight(), button["text"])
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button["text"])
+                win.destroy()

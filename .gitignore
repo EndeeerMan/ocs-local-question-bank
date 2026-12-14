@@ -1,0 +1,14 @@
+.build/
+__pycache__/
+*.py[cod]
+*.dpapi
+*.exe
+*.exe.previous
+logs/
+*.sqlite3*
+model-prices.json
+*.zip
+*.html
+.env
+.env.*
+.venv/

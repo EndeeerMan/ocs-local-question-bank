@@ -1,0 +1,187 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+import sqlite3
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from log_archive import Archive
+from question_report import Picture, QuestionReport
+
+
+SAMPLE = QuestionReport(
+    started="2026-12-14 12:34:56", provider="本地网关 Straße", model="Vision-7", protocol="genai",
+    source="responses", status=200, upstream_status=200, elapsed=1.2345678901,
+    question="题干 [图片1]\nA. [图片2]\nB. 10%_哦 🎵", request_json='{"body":"<已隐藏>"}',
+    answer="模型原文", ocs_answer="答案甲", response_json='{"text":"答案甲"}',
+    images=(Picture("题干 [图片1]", "image/png", b"\x89PNG\0\xff"),
+            Picture("选项 A [图片2]", "image/jpeg", bytes(range(256)))),
+    error="", usage="输入 112，输出 8", skipped=1, digest="a" * 64)
+FAILURE = replace(SAMPLE, question="另一个问题", images=(), answer="", ocs_answer="", status=502,
+                  upstream_status=None, error="连接失败")
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.directory = self.root / "中文日志 % #"
+        self.archive = Archive(self.directory)
+
+    def test_only_save_creates_database(self):
+        archive = self.archive
+        self.assertEqual(archive.path, self.directory / "ocs-history.sqlite3")
+        self.assertEqual(archive.list_reports(), (0, ()))
+        self.assertEqual(archive.list_messages(), (0, ()))
+        self.assertIsNone(archive.get(1))
+        archive.clear()
+        with self.assertRaises(FileNotFoundError):
+            archive.backup_to(self.root / "absent.db")
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(archive.save((), ()), (0, 0))
+        self.assertTrue(archive.path.is_file())
+
+    def test_roundtrip_order_duplicates_and_search(self):
+        self.assertEqual(self.archive.save([("a", SAMPLE), ("b", FAILURE), ("a", FAILURE)],
+                                           [("a", "日志"), ("a", "重复")]), (2, 1))
+        archive = Archive(self.directory)
+        self.assertEqual(archive.save(iter([("a", FAILURE), ("c", SAMPLE)]),
+                                      iter([("b", "日志"), ("c", "结束")])), (1, 2))
+        count, rows = archive.list_reports()
+        self.assertEqual(count, 3)
+        self.assertEqual([archive.get(number) for number, _ in rows], [SAMPLE, FAILURE, SAMPLE])
+        self.assertEqual([s.question for _, s in rows], [SAMPLE.question, FAILURE.question, SAMPLE.question])
+        self.assertEqual((rows[0][1].started, rows[0][1].ocs_answer), (SAMPLE.started, SAMPLE.ocs_answer))
+        self.assertEqual(rows[1][1].error, FAILURE.error)
+        self.assertEqual(archive.list_reports(offset=1, limit=1), (3, rows[1:2]))
+        self.assertEqual(archive.list_reports(state=2), (1, rows[1:2]))
+        for query in ("12:34", "题干", "答案甲", "模型原文", "vision-7", "STRASSE", "%_"):
+            self.assertEqual(archive.list_reports(query, state=1), (2, rows[::2]))
+        self.assertEqual(archive.list_reports("%_")[0], 2)
+        self.assertEqual(archive.list_reports("' OR 1=1 --"), (0, ()))
+        self.assertEqual(archive.list_messages(limit=2), (3, ("日志", "结束")))
+        self.assertEqual(archive.list_messages(offset=1, limit=2), (3, ("日志", "日志")))
+        self.assertEqual(archive.list_messages(offset=3), (3, ()))
+
+    def test_summaries_do_not_fetch_binary_or_json(self):
+        self.archive.save([("1", SAMPLE)], [])
+        real_connect = sqlite3.connect
+
+        def guarded_connect(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            def authorize(action, table, column, *_):
+                if action == sqlite3.SQLITE_READ and (table == "pictures" or column in ("request_json", "response_json")):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            db.set_authorizer(authorize)
+            return db
+
+        with patch("log_archive.sqlite3.connect", guarded_connect):
+            self.assertEqual(self.archive.list_reports("题干")[0], 1)
+        with closing(real_connect(self.archive.path)) as db:
+            self.assertEqual(db.execute("SELECT typeof(data) FROM pictures").fetchall(), [("blob",)] * 2)
+
+    def test_long_answers_only_shortened_for_display(self):
+        long_text = "长" * 4096 + "查询末尾"
+        report = replace(SAMPLE, question="测试", ocs_answer=long_text, error="错" * 4096)
+        self.archive.save([("a", report)], [])
+        count, ((number, summary),) = self.archive.list_reports("查询末尾")
+        self.assertEqual(count, 1)
+        self.assertEqual(summary.ocs_answer, long_text[:512])
+        self.assertEqual(len(summary.error), 512)
+        self.assertEqual(self.archive.get(number), report)
+        copy = Archive(self.root)
+        self.archive.backup_to(copy.path)
+        self.assertEqual(copy.get(number), report)
+
+    def test_transaction_rolls_back_reports_images_and_messages(self):
+        def broken():
+            yield "a", "保存中"
+            raise RuntimeError("中断")
+        with self.assertRaises(RuntimeError):
+            self.archive.save([("a", SAMPLE)], broken())
+        self.assertEqual(self.archive.list_reports(), (0, ()))
+        self.assertEqual(self.archive.list_messages(), (0, ()))
+        self.assertEqual(self.archive.save([("a", SAMPLE)], [("a", "重试")]), (1, 1))
+
+    def test_backup_during_uncommitted_transaction(self):
+        self.archive.save([("old", SAMPLE)], [("old", "保存完成")])
+        pending, release = Event(), Event()
+
+        def delayed():
+            pending.set()
+            self.assertTrue(release.wait(5))
+            yield "new", "之后保存"
+
+        copy = Archive(self.root)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            saving = pool.submit(self.archive.save, [("new", FAILURE)], delayed())
+            try:
+                self.assertTrue(pending.wait(5))
+                self.archive.backup_to(copy.path)
+            finally:
+                release.set()
+            self.assertEqual(saving.result(), (1, 1))
+        self.assertEqual(copy.list_reports()[0], 1)
+        self.assertEqual(copy.list_messages(), (1, ("保存完成",)))
+        self.assertEqual(self.archive.list_reports()[0], 2)
+
+    def test_backup_and_clear_only_owned_data(self):
+        self.archive.save([("a", SAMPLE)], [("a", "日志")])
+        number = self.archive.list_reports()[1][0][0]
+        copy = Archive(self.root)
+        self.archive.backup_to(copy.path)
+        with self.assertRaises(FileExistsError):
+            self.archive.backup_to(copy.path)
+        other = self.directory / "other.db"
+        other.write_bytes(b"other")
+        self.archive.clear()
+        fresh = Archive(self.directory)
+        self.assertIsNone(fresh.get(number))
+        self.assertEqual(fresh.list_messages(), (0, ()))
+        with closing(sqlite3.connect(fresh.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pictures").fetchone(), (0,))
+        self.assertEqual(other.read_bytes(), b"other")
+        self.assertEqual(copy.get(number), SAMPLE)
+        self.assertEqual(copy.list_messages(), (1, ("日志",)))
+        fresh.save([("a", FAILURE)], [])
+        self.assertIsNone(fresh.get(number))
+
+    def test_refuse_wrong_application_or_newer_version(self):
+        self.archive.save([("a", SAMPLE)], [])
+        for pragma in ("user_version=99", "user_version=1; PRAGMA application_id=0"):
+            with closing(sqlite3.connect(self.archive.path)) as db:
+                db.executescript("PRAGMA " + pragma)
+            original = self.archive.path.read_bytes()
+            with self.assertRaises(ValueError):
+                self.archive.clear()
+            with self.assertRaises(ValueError):
+                self.archive.save([("b", FAILURE)], [])
+            with self.assertRaises(ValueError):
+                self.archive.backup_to(self.root / "bad.db")
+            self.assertEqual(self.archive.path.read_bytes(), original)
+
+    def test_existing_empty_file_not_claimed(self):
+        self.directory.mkdir()
+        self.archive.path.touch()
+        with self.assertRaises(ValueError):
+            self.archive.save([("a", SAMPLE)], [])
+        self.assertEqual(self.archive.path.read_bytes(), b"")
+
+    def test_parallel_connections(self):
+        def save(index):
+            archive = self.archive if index % 2 else Archive(self.directory)
+            uid = str(index)
+            added = archive.save([("shared", SAMPLE), (uid, SAMPLE)], [("shared", "通用"), (uid, uid)])
+            total, page = archive.list_reports()
+            self.assertEqual(total, len(page))
+            return added
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(save, range(15)))
+        self.assertEqual(tuple(map(sum, zip(*results))), (16, 16))
+        self.assertEqual(self.archive.list_messages()[0], 16)
+        self.assertEqual(self.archive.list_reports()[0], 16)
