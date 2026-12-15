@@ -1,3 +1,4 @@
+import gc
 import json
 import socket
 import sys
@@ -71,6 +72,20 @@ class EndpointTests(unittest.TestCase):
             p = replace(p, url=base + "{model}/run?api-version=2025", exact=True)
             self.assertEqual(p.endpoint("a/b"), base + "a%2Fb/run?api-version=2025")
 
+    def test_genai_switches_action_and_sse_without_rewriting_gateway_query(self):
+        base = "https://example.test/v1beta/models/"
+        for exact, slash in ((False, ""), (True, "/")):
+            with self.subTest(exact=exact):
+                url = base + "{model}:streamGenerateContent" + slash + "?region=a%20b&alt=sse&flag=&x=a+b&%61lt=ss%65"
+                p = Provider(url=url, protocol="genai", exact=exact)
+                rest = slash + "?region=a%20b&flag=&x=a+b"
+                self.assertEqual(p.endpoint("models/demo"), base + "demo:generateContent" + rest)
+                self.assertEqual(p.endpoint("models/demo", True), base + "demo:streamGenerateContent" + rest + "&alt=sse")
+        url = base + "fixed:generateContent?alt=json&tag=1&tag=2"
+        self.assertEqual(replace(p, url=url).endpoint("other"), url)
+        self.assertEqual(replace(p, url=url).endpoint("other", True),
+                         base + "fixed:streamGenerateContent?tag=1&tag=2&alt=sse")
+
     def test_validation(self):
         p = Provider(key="dummy", url="https://example.test")
         for url in ("bad url", "ftp://a", "https://user:pw@example.test", "https://a:99999",
@@ -105,6 +120,11 @@ class EndpointTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "仅测试 Windows 桌面应用")
 class DesktopTests(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        # 下一批测试会启动 HTTP 工作线程，先在主线程回收窗口和图片。
+        gc.collect()
+
     def setUp(self):
         import tkinter as tk
         from ocs_proxy.ui import App
@@ -124,6 +144,42 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(self.app.journal.close)
         self.addCleanup(self.app.usage.close)
         self.addCleanup(self.app.proxy.stop)
+
+    def test_legacy_invalid_model_is_editable_but_cannot_be_copied_or_tested(self):
+        app = self.app
+        for protocol, model in (("genai", "models/"), ("genai", ".."), ("chat", "ocs-local")):
+            with self.subTest(protocol=protocol, model=model):
+                legacy = Provider(protocol=protocol, key="private-key", model=model,
+                                  exact=True, url="https://example.test/gateway")
+                save(replace(app.config, providers=[legacy]), self.path)
+                app.config = load(self.path)
+                app._select(0)
+                self.assertTrue(app.ocs_active)
+                self.dialog.reset_mock()
+                with patch.object(app, "copy") as copied, patch("ocs_proxy.ui.messagebox.askokcancel",
+                                                                return_value=False) as confirm:
+                    app.copy_ocs()
+                    app.test()
+                    copied.assert_not_called()
+                    confirm.assert_not_called()
+                self.assertEqual(self.dialog.call_count, 2)
+                for call in self.dialog.call_args_list:
+                    self.assertIn("模型名", call.args[1])
+                    self.assertNotIn(legacy.key, call.args[1])
+                app.model.set("valid-model")
+                app.commit(False)
+                self.assertEqual(load(self.path).current.model, "valid-model")
+
+    def test_reserved_model_cannot_be_saved_but_empty_is_allowed(self):
+        app = self.app
+        app.key.set("test-key")
+        app.model.set("ocs-local")
+        app.commit(False)
+        self.dialog.assert_called_once()
+        self.assertFalse(self.path.exists())
+        app.model.set("")
+        app.commit(False)
+        self.assertEqual(load(self.path).current.model, "")
 
     def test_local_retry_setting_persists_and_updates_running_server(self):
         from tkinter import ttk
@@ -278,6 +334,52 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(app.config, load(self.path))
         self.assertEqual(before.server_port, app.config.port)
 
+    def test_failed_save_never_activates_the_draft_or_restarts_the_listener(self):
+        app = self.app
+        app.key.set("first-secret")
+        app.model.set("original")
+        app.commit(True)
+        original, listener = app.config, app.proxy.server
+        with socket.socket() as temp:
+            temp.bind(("127.0.0.1", 0))
+            other = temp.getsockname()[1]
+        observed = []
+
+        def fail(_):
+            observed.append((app.proxy.server, app.proxy.server.config.current.model))
+            raise OSError("locked")
+
+        for port in (original.port, other):
+            with self.subTest(port=port), patch("ocs_proxy.ui.save", side_effect=fail):
+                draft = replace(original, port=port, providers=[replace(original.current, model="unsaved")])
+                self.assertFalse(app._save(draft))
+                self.assertEqual(observed[-1], (listener, "original"))
+                self.assertIs(app.proxy.server, listener)
+                self.assertIs(listener.config, original)
+                self.assertIs(app.config, original)
+                self.assertEqual(load(self.path), original)
+        # 保存失败也必须释放新端口，下次可以直接重试。
+        self.assertTrue(app._save(replace(original, port=other)))
+        self.assertEqual(app.proxy.server.server_port, other)
+        self.assertEqual(load(self.path), app.proxy.server.config)
+
+    def test_failed_first_save_keeps_service_stopped_and_port_available(self):
+        app = self.app
+        app.key.set("sample")
+        observed = []
+
+        def fail(_):
+            observed.append(app.proxy.server)
+            raise OSError("locked")
+
+        with patch("ocs_proxy.ui.save", side_effect=fail):
+            app.commit(True)
+        self.assertEqual(observed, [None])
+        self.assertIsNone(app.proxy.server)
+        self.assertFalse(self.path.exists())
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", app.config.port))
+
     def test_model_panel_preview_save_switch_reset(self):
         import tkinter as tk
         from tkinter import ttk
@@ -317,6 +419,38 @@ class DesktopTests(unittest.TestCase):
         app.commit(False)
         self.assertEqual(load(self.path).current.model_params, {"genai": {"max_tokens": 950}})
         self.dialog.assert_not_called()
+
+    def test_failed_worker_start_restores_controls_and_exit_count(self):
+        app = self.app
+        app.key.set("fake")
+        app.model.set("demo")
+        with patch("ocs_proxy.ui.messagebox.askokcancel", return_value=True), \
+                patch("ocs_proxy.ui.threading.Thread.start", side_effect=RuntimeError("no threads")):
+            for button, action, text in ((app.test_btn, app.test, "测试连接"),
+                                         (app.fetch_btn, app.fetch_models, "获取列表")):
+                with self.subTest(text=text):
+                    self.dialog.reset_mock()
+                    action()
+                    self.dialog.assert_called_once()
+                    self.assertFalse(button.instate(["disabled"]))
+                    self.assertEqual(button["text"], text)
+                    self.assertEqual(app.proxy.activity.pause(), 0)
+                    app.proxy.activity.resume()
+
+    def test_connection_result_redacts_the_tested_provider_even_if_inactive(self):
+        app = self.app
+        other = Provider(name="备用 test-key-123", key="test-key-123", model="demo")
+        app.config = replace(app.config, providers=[Provider(key="different-key"), other])
+        app._select(0)
+        with patch("ocs_proxy.ui.messagebox.askokcancel", return_value=True), \
+                patch("ocs_proxy.ui.check_provider"):
+            app.test(1)
+            event = app.events.get(timeout=3)
+        self.assertIn("备用", event[0])
+        self.assertNotIn(other.key, event[0])
+        app.events.put(event)
+        app._drain_events()
+        self.assertNotIn(other.key, app.history[-1])
 
     def test_model_list_ignores_old_provider_results(self):
         app = self.app

@@ -1,5 +1,6 @@
 """验证桌面题目预览和独立 HTML 报告的内容与图片显示。"""
 import base64
+import gc
 from html import escape
 from html.parser import HTMLParser
 import io
@@ -54,6 +55,7 @@ class QuestionViewTests(unittest.TestCase):
             raise unittest.SkipTest("没有可用的 Tk 显示环境") from exc
         cls.root.withdraw()
         cls.addClassCleanup(cls.root.destroy)
+        cls.addClassCleanup(gc.collect)
 
     def setUp(self):
         self.viewer = view.QuestionView(self.root)
@@ -139,6 +141,25 @@ class QuestionViewTests(unittest.TestCase):
         self.assertFalse(panel.text.window_names())
         self.assertFalse(panel._slots)
 
+    @patch.object(view, "Image", None)
+    def test_released_widgets_no_longer_hold_tk_images(self):
+        # 持有已销毁控件模拟尚未回收的回调引用，不能等到后台线程触发 GC 才删图。
+        for action in ("clear", "destroy"):
+            with self.subTest(action=action):
+                panel = view.QuestionView(self.root)
+                panel.show(report(picture()))
+                self.root.update_idletasks()
+                slot = panel._slots[0][1]
+                name = str(slot.photo)
+                self.assertIn(name, self.root.tk.call("image", "names"))
+                if action == "clear":
+                    panel.show(None)
+                    self.addCleanup(panel.destroy)
+                else:
+                    panel.destroy()
+                self.assertNotIn(name, self.root.tk.call("image", "names"))
+                self.assertIsNone(slot.photo)
+
     def test_switch_during_load_bad_image_then_good(self):
         panel = self.viewer
         panel.show(report(picture("旧数据")))
@@ -156,6 +177,43 @@ class QuestionViewTests(unittest.TestCase):
             photo = view._photo(self.viewer, sample, zoom=2)
             self.assertEqual((photo.width(), photo.height()), (2, 2))
 
+    def test_zoom_keeps_each_edge_or_visible_center(self):
+        source = tk.PhotoImage(master=self.root, width=800, height=240)
+        data = self.root.tk.call(source, "data", "-format", "png")
+        self.viewer._open(picture(data=data))
+        win = self.viewer.grab_current()
+        # 隐藏的父窗口不会给画布分配实际尺寸，单独映射全透明子窗口。
+        win.attributes("-alpha", 0)
+        win.transient("")
+        win.geometry("460x370")
+        win.deiconify()
+        self.root.update()
+        canvas = next(w for w in win.winfo_children() if isinstance(w, tk.Canvas))
+        tools = next(w for w in win.winfo_children() if isinstance(w, tk.Frame))
+        buttons = {w["text"]: w for w in tools.winfo_children() if isinstance(w, view.ttk.Button)}
+
+        canvas.xview_moveto(1)
+        self.assertEqual(canvas.yview(), (0, 1))
+        buttons["2 倍"].invoke()
+        self.assertEqual(canvas.xview()[1], 1)
+        self.assertLess(canvas.yview()[1], 1)
+        self.assertAlmostEqual(sum(canvas.yview()) / 2, 0.5, delta=1 / 480)
+
+        canvas.xview_moveto(0.22)
+        canvas.yview_moveto(1)
+        center = sum(canvas.xview()) / 2
+        buttons["4 倍"].invoke()
+        self.assertAlmostEqual(sum(canvas.xview()) / 2, center, delta=1 / 3200)
+        self.assertEqual(canvas.yview()[1], 1)
+        buttons["2 倍"].invoke()
+        self.assertAlmostEqual(sum(canvas.xview()) / 2, center, delta=1 / 1600)
+        self.assertEqual(canvas.yview()[1], 1)
+
+        canvas.xview_moveto(0)
+        canvas.yview_moveto(0)
+        buttons["4 倍"].invoke()
+        self.assertEqual((canvas.xview()[0], canvas.yview()[0]), (0, 0))
+
     def test_clearing_closes_zoom_and_restores_grab(self):
         class HiddenWindow(tk.Toplevel):
             def __init__(self, *args, **kw):
@@ -167,8 +225,11 @@ class QuestionViewTests(unittest.TestCase):
         with patch.object(view.tk, "Toplevel", HiddenWindow):
             self.viewer._open(picture())
             self.assertIsInstance(self.viewer.grab_current(), HiddenWindow)
+            canvas = next(c for c in self.viewer.grab_current().winfo_children() if isinstance(c, tk.Canvas))
+            name = str(canvas.photo)
             self.viewer.show(None)
             self.assertIs(self.root.grab_current(), self.root)
+            self.assertNotIn(name, self.root.tk.call("image", "names"))
 
     @unittest.skipUnless(view.Image, "需要 Pillow")
     def test_adaptive_jpeg_thumbnail_and_original(self):

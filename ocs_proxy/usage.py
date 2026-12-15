@@ -12,7 +12,7 @@ from threading import Lock
 from urllib.parse import unquote
 
 from .report import clean_message
-from .tokens import _object, token_totals, update_counts
+from .tokens import token_totals, update_counts, usage_sources
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,34 +226,42 @@ class UsageCapture:
         self.counts = {}
         self.line, self.data = bytearray(), bytearray()
         self.skip = False
+        self._first_line = True
+        self._after_cr = False
 
     def observe(self, reply):
         # SSE 的用量是累计快照。Anthropic 的输入通常在 message_start，输出在 message_delta。
         if not isinstance(reply, dict):
             return
-        nested = {"responses": "response", "anthropic": "message"}.get(self.protocol)
-        body = _object(reply.get(nested)) or reply
-        usage = _object(body.get("usageMetadata" if self.protocol == "genai" else "usage"))
-        for data in (usage, body, reply):
-            cost = _dollars(data)
+        for body, usage in usage_sources(reply, self.protocol):
+            if usage:
+                update_counts(self.counts, self.protocol, usage)
+            cost = _dollars(usage)
+            if cost is None:
+                cost = _dollars(body)
             if cost is not None:
                 self.cost = cost
-                break
-        if usage:
-            update_counts(self.counts, self.protocol, usage)
 
     def feed(self, chunk, sse=True):
         """只旁路观察已写给客户端的字节。超限丢弃该事件，后续事件仍可正常计数。"""
+        if not chunk:
+            return
         if not sse:  # 少数网关在要求流式时仍返回完整 JSON。
             if len(self.data) + len(chunk) > MAX_EVENT:
                 self.skip = True
             elif not self.skip:
                 self.data.extend(chunk)
             return
+        # SSE 支持 CR、LF 和 CRLF。跨块的 CRLF 只能算一次换行。
+        if self._after_cr:
+            chunk = chunk.removeprefix(b"\n")
+        self._after_cr = chunk.endswith(b"\r")
+        chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         for index, part in enumerate(chunk.split(b"\n")):
             if index:
-                if self.line.endswith(b"\r"):
-                    self.line.pop()
+                if self._first_line:
+                    self._first_line = False
+                    self.line = self.line.removeprefix(b"\xef\xbb\xbf")
                 if not self.line:
                     self._parse()
                 elif not self.skip and self.line.startswith(b"data:"):
@@ -267,7 +275,7 @@ class UsageCapture:
                 self.line.extend(part)
 
     def _parse(self):
-        if not self.skip and (b"usage" in self.data or b"cost" in self.data):
+        if not self.skip and (b"usage" in self.data or b"cost" in self.data or b"totalCostUsd" in self.data):
             try:
                 self.observe(json.loads(self.data))
             except (ValueError, RecursionError):

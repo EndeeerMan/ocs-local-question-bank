@@ -22,6 +22,15 @@ def _count(value):
     return type(value) is int and 0 <= value <= MAX_COUNT
 
 
+def usage_sources(reply, protocol):
+    """先读网关外层，再用原生事件内的有效字段覆盖同名计数。"""
+    key = "usageMetadata" if protocol == "genai" else "usage"
+    yield reply, _object(reply.get(key))
+    wrapper = {"responses": "response", "anthropic": "message"}.get(protocol)
+    if wrapper and isinstance(body := reply.get(wrapper), dict):
+        yield body, _object(body.get(key))
+
+
 def update_counts(counts, protocol, usage):
     """把上游的累计快照合入本次请求，保留流式响应先前事件中的字段。"""
     def put(key, *values):
@@ -83,7 +92,7 @@ def token_totals(c, protocol):
 
 def reply_tokens(reply, protocol):
     counts = {}
-    usage = reply.get("usageMetadata" if protocol == "genai" else "usage")
-    if isinstance(usage, dict):
-        update_counts(counts, protocol, usage)
+    for _, usage in usage_sources(reply, protocol):
+        if usage:
+            update_counts(counts, protocol, usage)
     return token_totals(counts, protocol)

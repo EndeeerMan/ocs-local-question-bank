@@ -20,6 +20,23 @@ HISTORY = "第 1 次连接中断，重试\n第 2 次收到 HTTP 503 <等待> & �
 
 
 class RetryHistoryTests(unittest.TestCase):
+    def test_review_filter_and_warning_search_share_summary_flags(self):
+        archive = Archive(Path(self.enterContext(TemporaryDirectory())))
+        clean = replace(SAMPLE, skipped=0)
+        warning = replace(clean, warnings="提示" * 300 + "Check-Blank")
+        failed = replace(SAMPLE, warnings="Check-Blank", error="请求中断", status=502)
+        archive.save([("ok", clean), ("skip", SAMPLE), ("warn", warning), ("fail", failed)], [])
+        total, rows = archive.list_reports()
+        self.assertEqual(total, 4)
+        self.assertEqual([n for n, r in rows if r.needs_review is True], [3, 2])
+        self.assertTrue(all(r.needs_review is False for n, r in rows if n in (1, 4)))
+        self.assertEqual(archive.list_reports(state=1), (3, rows[1:]))
+        self.assertEqual(archive.list_reports(state=3), (2, rows[1:3]))
+        self.assertEqual(archive.list_reports(state=3, offset=1, limit=1), (2, rows[2:3]))
+        self.assertEqual(archive.list_reports("CHECK-BLANK"), (2, rows[:2]))
+        self.assertEqual(archive.list_reports("check-blank", state=2), (1, rows[:1]))
+        self.assertEqual(archive.list_reports("check-blank", state=3), (1, rows[1:2]))
+
     def test_trace_redacts_retries_and_preserves_outcome(self):
         provider = SimpleNamespace(name="服务商", model="模型", protocol="chat", key="provider-secret",
                                    headers={"X-Test": "header-secret"}, url="https://example.test/")
@@ -67,6 +84,21 @@ class LegacyRetryTests(unittest.TestCase):
     def version(self, archive):
         with closing(sqlite3.connect(archive.path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
             return db.execute("PRAGMA user_version").fetchone()[0]
+
+    def test_legacy_review_filter_uses_skipped_without_upgrading(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                if version == 2:
+                    with closing(sqlite3.connect(self.archive.path)) as db, db:
+                        db.execute("ALTER TABLE reports ADD COLUMN retries TEXT NOT NULL DEFAULT ''")
+                        db.execute("PRAGMA user_version = 2")
+                original = self.archive.path.read_bytes()
+                total, ((number, report),) = self.archive.list_reports("vision", state=3)
+                self.assertEqual((total, number), (1, 1))
+                self.assertIs(report.needs_review, True)
+                self.assertEqual(self.archive.list_reports("Check-Blank"), (0, ()))
+                self.assertEqual(self.version(self.archive), version)
+                self.assertEqual(self.archive.path.read_bytes(), original)
 
     def test_old_database_and_zip_remain_unmodified_on_read(self):
         original = self.archive.path.read_bytes()

@@ -15,7 +15,7 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from . import APP_NAME
-from .report import Picture, QuestionReport, ReportStore, render_html
+from .report import HTML_BASE_STYLE, Picture, QuestionReport, ReportStore, html_status, render_html
 
 
 _APPLICATION_ID = 0x4F43534C  # OCSL
@@ -48,8 +48,7 @@ COMMIT;
 """
 _FIELDS = tuple(f.name for f in fields(QuestionReport) if f.name != "images")
 _COLUMNS = ", ".join(_FIELDS)
-_INSERT = (f"INSERT INTO reports(uid, {_COLUMNS}) VALUES (?, {', '.join('?' for _ in _FIELDS)}) "
-           "ON CONFLICT(uid) DO NOTHING")
+_INSERT = f"INSERT INTO reports(uid, {_COLUMNS}) VALUES (?, {', '.join('?' for _ in _FIELDS)})"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -58,6 +57,7 @@ class Summary:
     question: str
     error: str
     ocs_answer: str
+    needs_review: bool = False
 
 
 def _check(db):
@@ -77,6 +77,11 @@ def _check(db):
         expected.difference_update(("diagnostics", "warnings"))
     if columns != expected:
         raise ValueError("日志报告字段与数据库版本不符。")
+    # 图片按列顺序写入，运行记录和图片也会随整库清空。操作前核对这两张表。
+    pictures = tuple(row[1] for row in db.execute("PRAGMA table_info(pictures)"))
+    messages = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+    if pictures != ("report_id", "position", "label", "mime", "data") or messages != {"id", "uid", "message"}:
+        raise ValueError("日志图片或运行记录字段与数据库版本不符。")
     return version
 
 
@@ -121,35 +126,52 @@ class Archive:
         added = 0
         with self._open(write=True, create=True) as db:
             for uid, report in reports:
-                row = db.execute(_INSERT, (uid, *(getattr(report, name) for name in _FIELDS)))
-                if not row.rowcount:
+                # 已持有写事务。先按唯一索引检查，避免重复绑定长正文和消耗自增编号。
+                if db.execute("SELECT 1 FROM reports WHERE uid = ?", (uid,)).fetchone():
                     continue
+                row = db.execute(_INSERT, (uid, *(getattr(report, name) for name in _FIELDS)))
                 db.executemany("INSERT INTO pictures VALUES (?, ?, ?, ?, ?)",
                                ((row.lastrowid, i, pic.label, pic.mime, pic.data)
                                 for i, pic in enumerate(report.images)))
                 added += 1
-            count = db.executemany("INSERT INTO messages(uid, message) VALUES (?, ?) "
-                                   "ON CONFLICT(uid) DO NOTHING", messages).rowcount
+            count = db.executemany("INSERT INTO messages(uid, message) SELECT ?, ? "
+                                   "WHERE NOT EXISTS (SELECT 1 FROM messages WHERE uid = ?)",
+                                   ((uid, text, uid) for uid, text in messages)).rowcount
             return added, count
+
+    def saved_uids(self, uids):
+        """只核对本次内存中的报告标识，不加载题目正文、图片或其他会话。"""
+        with self._open() as db:
+            if db is None or not uids:
+                return set()
+            placeholders = ", ".join("?" for _ in uids)
+            sql = f"SELECT uid FROM reports WHERE uid IN ({placeholders})"
+            return {uid for uid, in db.execute(sql, tuple(uids))}
 
     def list_reports(self, query="", state=0, offset=0, limit=100):
         """搜索完整内容，列表只取每项前 512 个字符，避免分页时加载大量长答案。"""
-        if state not in (0, 1, 2):
+        if state not in (0, 1, 2, 3):
             raise ValueError("未知的日志筛选状态。")
-        where = ("1", "error = ''", "error <> ''")[state]
         args = {"term": query.strip().casefold(), "offset": offset, "limit": limit}
-        if args["term"]:
-            searchable = ("started", "question", "ocs_answer", "answer", "model", "provider", "error")
-            where += " AND (" + " OR ".join(f"instr(fold({col}), :term)" for col in searchable) + ")"
         with self._open() as db:
             if db is None:
                 return 0, ()
-            db.create_function("fold", 1, str.casefold)
+            # 旧库只有跳过的图片数。列表标记与筛选共用条件，需核对的题仍属于成功记录。
+            has_warnings = db.execute("PRAGMA user_version").fetchone()[0] >= 3
+            issues = "skipped > 0 OR warnings <> ''" if has_warnings else "skipped > 0"
+            review = f"error = '' AND ({issues})"
+            where = ("1", "error = ''", "error <> ''", review)[state]
+            if args["term"]:
+                searchable = ("started", "question", "ocs_answer", "answer", "model", "provider", "error")
+                if has_warnings:
+                    searchable += ("warnings",)
+                db.create_function("fold", 1, str.casefold)
+                where += " AND (" + " OR ".join(f"instr(fold({col}), :term)" for col in searchable) + ")"
             total = db.execute("SELECT COUNT(*) FROM reports WHERE " + where, args).fetchone()[0]
             rows = db.execute("SELECT id, started, substr(question,1,512), substr(error,1,512), "
-                              "substr(ocs_answer,1,512) FROM reports "
+                              f"substr(ocs_answer,1,512), ({review}) FROM reports "
                               f"WHERE {where} ORDER BY id DESC LIMIT :limit OFFSET :offset", args)
-            return total, tuple((row[0], Summary(*row[1:])) for row in rows)
+            return total, tuple((row[0], Summary(*row[1:-1], needs_review=bool(row[-1]))) for row in rows)
 
     def get(self, id):
         with self._open() as db:
@@ -198,26 +220,43 @@ _HEADER = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{app_name} · 日志目录</title>
-<style>
-*{box-sizing:border-box}
-body{font:16px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;color:#172538;background:#f3f6fc;
-     margin:auto;max-width:1100px;padding:30px 22px;overflow-wrap:anywhere}
-h1{font-size:26px;margin:0 0 12px}
-p,time,small{color:#627086}
-p{font-size:14px;margin:8px 0}
-a{color:#245bc5;text-underline-offset:3px}
-main{background:white;border:1px solid #e2e8f0;border-radius:24px;margin-top:24px;overflow:hidden}
-article{display:grid;grid-template-columns:168px minmax(0,1fr) 24%;gap:18px;padding:14px 20px}
-article+article{border-top:1px solid #e2e8f0}
-article:hover,article:focus-within{background:#edf2fc}
-time{display:block;font-size:14px}
-strong{font-weight:600}
-.failed{color:#a23434}
-@media(max-width:720px){article{grid-template-columns:1fr;gap:5px}time{display:inline;margin-left:12px}}
+<style>""" + HTML_BASE_STYLE + """
+a{color:var(--blue);text-underline-offset:3px;text-decoration-thickness:1px}
+a:hover{color:#123c84}
+.headline strong{font-size:15px;color:var(--muted)}
+.hint+.hint{margin-top:5px}
+main{margin-top:18px}
+table{width:100%;table-layout:fixed;border-spacing:0;text-align:left}
+th,td{padding:16px 18px;vertical-align:top;font-weight:400}
+thead th{color:var(--muted);font-size:14px;font-weight:600;padding-block:12px}
+thead th:first-child{width:190px}
+thead th:last-child{width:26%}
+tbody th,td{border-top:1px solid var(--line)}
+tbody tr:hover,tbody tr:focus-within{background:var(--soft)}
+tbody tr:last-child th{border-bottom-left-radius:16px}
+tbody tr:last-child td:last-child{border-bottom-right-radius:16px}
+time{display:block;font-size:14px;color:var(--muted)}
+td a{font-weight:600}
+td div{margin-top:4px}
+.empty{padding:24px;color:var(--muted);text-align:center}
+@media screen and (max-width:720px){
+  table,tbody,tr,th,td{display:block}
+  thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  tbody tr{padding:14px}tbody tr+tr{border-top:1px solid var(--line)}
+  th,td{padding:0}tbody th,td{border:0}
+  time{display:inline;margin-left:12px}
+  td{margin-top:8px}td:last-child{display:flex;align-items:baseline;gap:10px}
+  .status{flex:none}td div{margin:0;min-width:0}
+}
+@media print{
+  thead{display:table-header-group}tr{break-inside:avoid}
+  th,td,thead th{padding:6pt}thead th,time{font-size:9pt}
+  thead th:first-child{width:108pt}
+}
 </style>
 </head>
 <body>
-<h1>{app_name} · 日志目录</h1>
+<header><strong>{app_name}</strong>
 """
 
 
@@ -248,11 +287,17 @@ def _write_bundle(snapshot, index, bundle):
 
     with index.open("x", encoding="utf-8", newline="\n") as html:
         html.write(_HEADER.replace("{app_name}", escape(APP_NAME)))
-        html.write(f'<strong>{reports:,} 份题目报告</strong>　<a href="runtime.log">查看 {messages:,} 条运行记录</a>\n')
-        html.write("<p>报告按保存时间从早到晚排列。完整解压后，点击题目查看实际发送的图片、模型原文和返回给 OCS 的答案。</p>\n"
-                   f"<p>也可以在 {escape(APP_NAME)} 中打开解压后的日志目录，读取其中的 ocs-history.sqlite3。"
-                   "压缩包含有题目、图片和作答记录，分享前请检查内容。</p>\n")
-        html.write("<main>\n" if reports else "<p>未保存题目报告。</p>\n")
+        html.write(f'<a href="runtime.log">查看 {messages:,} 条运行记录</a></header>\n'
+                   f'<div class="headline"><h1>日志目录</h1><strong>{reports:,} 份题目报告</strong></div>\n'
+                   '<p class="hint">报告按保存时间从早到晚排列。完整解压后，点击题目查看实际发送的图片、模型原文和返回给 OCS 的答案。</p>\n'
+                   f'<p class="hint">也可以在 {escape(APP_NAME)} 中打开解压后的日志目录，读取其中的 ocs-history.sqlite3。'
+                   '压缩包含有题目、图片和作答记录，分享前请检查内容。</p>\n'
+                   '<main class="card">\n')
+        if reports:
+            html.write('<table aria-label="题目报告"><thead><tr><th scope="col">题号与开始时间</th>'
+                       '<th scope="col">题目</th><th scope="col">状态与结果</th></tr></thead><tbody>\n')
+        else:
+            html.write('<p class="empty">未保存题目报告。</p>\n')
         number = 0
         for page in _pages(snapshot.list_reports, reports):
             for row_id, summary in reversed(page):
@@ -262,15 +307,15 @@ def _write_bundle(snapshot, index, bundle):
                 if report is None:
                     raise ValueError("日志快照缺少题目详情，未生成压缩包。")
                 bundle.writestr(path, render_html(report))
+                status = html_status(report, compact=True)
                 del report  # 下一次读取原图前释放本题。
                 title = _brief(summary.question, 160) or "查看题目"
-                result = (f'<span class="failed">失败 · {_brief(summary.error, 60)}</span>'
-                          if summary.error else f'<span>{_brief(summary.ocs_answer, 60) or "未记录答案"}</span>')
-                html.write(f'<article><div><small>第 {number} 题</small><time>{escape(summary.started)}</time></div>'
-                           f'<a href="{path}">{title}</a>{result}</article>\n')
+                result = _brief(summary.error or summary.ocs_answer, 60) or "未记录答案"
+                html.write(f'<tr><th scope="row">第 {number} 题<time>{escape(summary.started)}</time></th>'
+                           f'<td><a href="{path}">{title}</a></td><td>{status}<div>{result}</div></td></tr>\n')
         if reports:
-            html.write("</main>\n")
-        html.write("</body></html>\n")
+            html.write("</tbody></table>\n")
+        html.write("</main></body></html>\n")
     bundle.write(index, "index.html")
 
 
@@ -319,14 +364,33 @@ class LogSession:
         self.closed = False
         self.notice = self.error = ""
 
-    def configure(self, config):
+    def configure(self, config, *, recheck=False):
         with self._lock:
-            if config.history_folder != self.archive.path.parent:
+            if recheck or config.history_folder != self.archive.path.parent:
                 self.archive = Archive(config.history_folder)
                 self._saved.clear()
                 self.notice = self.error = ""
                 self.version += 1
+                # 排在旧目录的写入之后。切回曾经使用过的目录时，库也可能已被替换。
+                numbers = {f"{self._prefix}:{n}": n for n, _ in self.reports.snapshot()[1]}
+                if numbers and not self.closed:
+                    self.pending += 1
+                    self._worker.submit(self._restore_saved, self.archive, numbers)
             self.auto = config.auto_save_logs
+
+    def _restore_saved(self, archive, numbers):
+        saved = set()
+        try:
+            saved = archive.saved_uids(numbers)
+        except (OSError, sqlite3.Error, ValueError):
+            # 无法核实时保留待保存状态，退出时仍应提示。
+            pass
+        finally:
+            with self._lock:
+                self.pending -= 1
+                if archive is self.archive:
+                    self._saved.update(numbers[uid] for uid in saved)
+                    self._saved.intersection_update(n for n, _ in self.reports.snapshot()[1])
 
     def record_question(self, report):
         with self._lock:

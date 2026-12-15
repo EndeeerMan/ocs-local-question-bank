@@ -42,16 +42,21 @@ def _connect_public(address, timeout, source_address=None):
     """Connect directly to a checked sockaddr. HTTP Host and TLS SNI keep the original name."""
     until = time.monotonic() + timeout
     addresses = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+    timed_out = False
     for family, kind, proto, _, sockaddr in addresses:
         if not _public(sockaddr[0]):
             continue
+        remaining = _remaining(until)
         sock = socket.socket(family, kind, proto)
         try:
-            sock.settimeout(_remaining(until))
+            sock.settimeout(remaining)
             sock.connect(sockaddr)
             return sock
-        except OSError:
+        except OSError as exc:
             sock.close()
+            timed_out |= isinstance(exc, TimeoutError)
+    if timed_out:
+        raise TimeoutError("下载图片超时")
     raise OSError("图片地址不能连接或不在公网")
 
 

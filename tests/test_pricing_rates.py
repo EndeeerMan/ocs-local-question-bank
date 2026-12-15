@@ -139,6 +139,18 @@ DEEP = """
 
 
 class GoogleRatesTests(unittest.TestCase):
+    def test_non_text_rows_do_not_replace_or_supply_text_rates(self):
+        table = HEADER + google_table("$1", "$4", "$0.10")
+        expected = {"gemini-test": {"input": 1, "output": 4, "cached": 0.1}}
+        for medium in ("images", "Image", "videos", "audio"):
+            with self.subTest(medium=medium):
+                extra = "".join(f"  ---\n  * {name} price ({medium})\n  * Free of charge\n  * $120\n"
+                                for name in ("Output", "Input", "Context caching"))
+                self.assertEqual(google_rates(table.replace("{% /table %}", extra + "{% /table %}")), expected)
+                self.assertEqual(google_rates(table.replace("including thinking tokens", medium)), {})
+        self.assertEqual(google_rates(table.replace("including thinking tokens", "text / image")), expected)
+        self.assertEqual(google_rates(HEADER + google_table("$1", "$99 (image context)")), {})
+
     def test_standard_text_only_and_html_entities(self):
         page = HEADER + google_table("$0.01", "$0.02", tier="Batch")
         page += google_table("$8 (audio)\n $0.22 (text / image / video)",

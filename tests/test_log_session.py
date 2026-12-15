@@ -107,6 +107,66 @@ class LogSessionTests(unittest.TestCase):
                 self.assertFalse(log.history)
                 self.assertEqual(log.archive.list_reports()[0], count)
 
+    def test_return_to_folder_rechecks_saved_ids_without_writing(self):
+        other = replace(self.config, log_directory=str(self.root / "历史 乙"))
+        with closing(LogSession(self.config)) as log:
+            log.reports.limit = 2
+            log.record_question(self.report)
+            self.assertTrue(log.save().result(5))
+            first = log.archive
+            original = first.path.read_bytes()
+            log.configure(other)
+            log.record_question(self.report)
+            self.assertTrue(log.save().result(5))
+            self.assertEqual(log.unsaved_questions(), 0)
+            log.configure(self.config)
+            log._worker.submit(lambda: None).result(5)
+            self.assertEqual(log.unsaved_questions(), 1)
+            self.assertFalse(log.capacity_warning())
+            self.assertEqual(first.path.read_bytes(), original)
+            log.configure(other)
+            log._worker.submit(lambda: None).result(5)
+            self.assertEqual(log.unsaved_questions(), 0)
+            # 原目录已被其他会话清空，不能因路径相同就误认为仍已保存。
+            first.clear()
+            log.configure(self.config)
+            log._worker.submit(lambda: None).result(5)
+            self.assertEqual(log.unsaved_questions(), 2)
+            self.assertTrue(log.capacity_warning())
+
+    def test_switch_back_while_save_is_pending_observes_committed_result(self):
+        other = replace(self.config, log_directory=str(self.root / "未用目录"))
+        with closing(LogSession(self.config)) as log:
+            ready, resume = self.pause_writes(log.archive)
+            log.record_question(self.report)
+            try:
+                saved = log.save()
+                self.assertTrue(ready.wait(3))
+                log.configure(other)
+                log.configure(self.config)
+                self.assertEqual(log.unsaved_questions(), 1)
+            finally:
+                resume.set()
+            self.assertTrue(saved.result(5))
+            log._worker.submit(lambda: None).result(5)
+            self.assertEqual(log.unsaved_questions(), 0)
+            self.assertEqual(log.pending, 0)
+            self.assertFalse(other.history_folder.exists())
+
+    def test_unreadable_folder_cannot_hide_unsaved_reports(self):
+        with closing(LogSession(self.config)) as log:
+            log.record_question(self.report)
+            self.assertTrue(log.save().result(5))
+            other = replace(self.config, log_directory=str(self.root / "损坏的目录"))
+            other.history_folder.mkdir()
+            file = other.history_folder / "ocs-history.sqlite3"
+            file.write_bytes(b"unrelated")
+            log.configure(other)
+            log._worker.submit(lambda: None).result(5)
+            self.assertEqual(log.unsaved_questions(), 1)
+            self.assertEqual(file.read_bytes(), b"unrelated")
+            self.assertEqual(log.pending, 0)
+
     def test_manual_retained_window_does_not_resave_overlapping_rows(self):
         with closing(LogSession(self.config)) as log:
             for n in range(201):

@@ -5,8 +5,11 @@ from hashlib import sha256
 import json
 from queue import Empty, Queue
 import threading
+from tempfile import TemporaryDirectory
 import unittest
+from zipfile import ZipFile
 
+from ocs_proxy.history import Archive, export_bundle
 from ocs_proxy.proxy import Proxy, encode
 from test_native_ocs import reply
 import test_proxy
@@ -88,6 +91,35 @@ class ReportHTTP(unittest.TestCase):
                     self.assertEqual((r.answer, r.ocs_answer, r.error, r.skipped), ("B", "B", "", 0))
         with self.assertRaises(Empty):
             self.reports.get(timeout=0.1)
+
+    def test_custom_follow_up_does_not_replace_the_question_in_reports_or_export(self):
+        folder = self.enterContext(TemporaryDirectory())
+        archive = Archive(folder)
+        for protocol, (path, field, key, _) in ROUTES.items():
+            with self.subTest(protocol=protocol):
+                def instruction(text):
+                    part = {"text": text}
+                    if protocol != "genai":
+                        part["type"] = "input_text" if protocol == "responses" else "text"
+                    return {"role": "user", key: [part]}
+
+                turns = [instruction("答题示范"), {"role": "user", key: "{{content}}"},
+                         instruction("请仅返回单个字母")]
+                self.http.use(protocol, ocs_bodies={protocol: {field: turns}})
+                self.http.up.reply = 200, reply(protocol, "B"), "application/json"
+                code, response = self.http.call(path, picture_question(protocol))
+                self.assertEqual(code, 200, response)
+                report = self.receive(code, response)
+                self.assertEqual(report.question, self.http.up.received[-1][2][field][1][key][0]["text"])
+                self.assertIn("看图判断", report.question)
+                self.assertEqual(len(report.images), 1)
+                self.assertIn("请仅返回单个字母", report.request_json)
+                archive.save([(protocol, report)], [])
+        self.assertEqual(archive.list_reports("看图判断")[0], len(ROUTES))
+        with ZipFile(export_bundle(archive, folder)) as bundle:
+            index = bundle.read("index.html").decode()
+            self.assertEqual(index.count("看图判断"), len(ROUTES))
+            self.assertNotIn("请仅返回单个字母", index)
 
     def test_chapter_header_in_actual_request_and_report(self):
         self.http.use("responses", ocs_prompt="{{title}}")

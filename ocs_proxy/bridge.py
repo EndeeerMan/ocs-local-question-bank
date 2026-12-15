@@ -182,11 +182,33 @@ def reply_text(data: dict, target: str):
     return text, reason
 
 
+def _require_complete(data, target, reason):
+    allowed = {"chat": ("stop",), "responses": (), "anthropic": ("end_turn", "stop_sequence"),
+               "genai": ("STOP",)}
+    if reason and reason not in allowed[target]:
+        raise ValueError("模型未完整作答，请检查输出上限或模型限制。")
+    if target == "responses" and (data.get("status", "completed") != "completed" or any(
+        item.get("type") == "message" and item.get("status", "completed") != "completed"
+        for item in data.get("output", [])
+    )):
+        raise ValueError("模型尚未生成完整答案。")
+
+
+def complete_text(data, target):
+    """题库和连接测试需要完整回复。报告仍可通过 reply_text 展示可见片段。"""
+    text, reason = reply_text(data, target)
+    _require_complete(data, target, reason)
+    return text
+
+
 def convert_response(data: dict, source: str, target: str, model: str) -> dict:
     text, reason = reply_text(data, target)
-    token, now = uuid.uuid4().hex, int(time.time())
     truncated = reason in ("length", "max_tokens", "MAX_TOKENS", "max_output_tokens")
     filtered = reason in ("content_filter", "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT")
+    # 可以准确映射的截断和过滤原因随正文传回，其他未完成状态不能改写成正常结束。
+    if not truncated and not filtered:
+        _require_complete(data, target, reason)
+    token, now = uuid.uuid4().hex, int(time.time())
     if source == "chat":
         result = {"id": "chatcmpl-" + token, "object": "chat.completion", "created": now,
                   "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": text},

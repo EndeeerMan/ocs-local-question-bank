@@ -13,12 +13,24 @@ import test_proxy
 
 
 CASES = (
+    ('["x<y","u>v"]', ["x<y", "u>v"]),
     ('["水","氧气","水"]', ["水", "氧气", "水"]),
     ('["C#","a;b","x|y"]', ["C#", "a;b", "x|y"]),
     ("甲\r\n乙\r\n丙", ["甲", "乙", "丙"]),
     ("1. 第一空\n2. 第二空", ["第一空", "第二空"]),
     ("1、甲2、乙", ["甲", "乙"]),
     ("（1）红色（2）蓝色", ["红色", "蓝色"]),
+    ("１．甲\n２．乙", ["甲", "乙"]),
+    ("第1空：甲；第2空：乙", ["甲", "乙"]),
+    ("（1）红色；（2）蓝色", ["红色", "蓝色"]),
+    ("1. 甲； 2. 乙", ["甲", "乙"]),
+    ("第１空：-3.14，第２空：9.81", ["-3.14", "9.81"]),
+    ("1．New York, USA; 2．London, UK", ["New York, USA", "London, UK"]),
+    ("1. 12:30\n2. 15:30", ["12:30", "15:30"]),
+    ("1:2\n3:4", ["1:2", "3:4"]),
+    ("1:123；2:456", ["123", "456"]),
+    ("1、2、3", ["1", "2", "3"]),
+    ("1、-2.50、1", ["1", "-2.50", "1"]),
     ("1. check 2. A couple of 3. definitely", ["check", "A couple of", "definitely"]),
     ("第一空 # 第二空 # 第三空", ["第一空", "第二空", "第三空"]),
     ("答案：春天#秋天", ["春天", "秋天"]),
@@ -61,6 +73,19 @@ class CompletionTests(unittest.TestCase):
         for text in ('["甲", "", "丙"]', '["甲", null, "丙"]', '["甲", "<img src=x>", "丙"]'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 normalize_completion(text, 3)
+
+    def test_incomplete_numbered_answers_do_not_shift(self):
+        for text in ("第1空：甲；第3空：丙", "1．甲\n1．乙", "（1）甲；（2）；（3）丙", "1. 甲； 2. "):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                normalize_completion(text, 2)
+
+    def test_single_box_and_decimal_values_are_not_renumbered(self):
+        for text in ("1．甲；2．乙", "1、2、3", "1. 甲\n3. 丙"):
+            with self.subTest(text=text):
+                self.assertEqual(json.loads(normalize_completion(text, 1)), [text])
+        for text in ("1.25\n2.50", "1．25；2．50"):
+            with self.subTest(text=text):
+                self.assertEqual(json.loads(normalize_completion(text, 2)), text.replace("；", "\n").splitlines())
 
     @unittest.skipUnless(NODE and all(p.is_file() for p in SOURCES), "需要 Node.js 和本地 OCS 源码")
     def test_real_ocs_split_and_resolve(self):
@@ -128,13 +153,15 @@ class CompletionAnswers(unittest.TestCase):
     def test_damaged_array_is_not_returned_as_plain_text(self):
         for raw in ('["甲", "乙"', '答案：["甲",', '["甲","乙",]', '["甲" "乙"]',
                     '```json\n["甲","乙', '{"answers":["甲"]', '{"answer":null}',
-                    '"甲","乙"]', '[1,2', '[1,]', '[NaN]', '[1e999]'):
-            with self.subTest(raw=raw), self.assertRaises(ValueError) as failure:
-                normalize_completion(raw, 2)
-            self.assertNotIn("甲", str(failure.exception))
+                    '"甲","乙"]', '[1,2', '[1,]', '[1, ,2]', '[,2]', '[NaN]', '[1e999]'):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError) as failure:
+                    normalize_completion(raw, 2)
+                self.assertNotIn("甲", str(failure.exception))
 
     def test_math_code_and_unconfirmed_count(self):
-        for raw in ("[0,1)", "[x,y]", '["甲", "乙"][0]', "[i for i in range(3)]", "C#; Java"):
+        for raw in ("[0,1)", "[x,y]", "[1 0]", "[1+2]", "[-3 -2]", '["甲", "乙"][0]',
+                    "[i for i in range(3)]", "C#; Java"):
             with self.subTest(raw=raw):
                 self.assertEqual(json.loads(normalize_completion(raw, 1)), [raw])
         self.assertEqual(json.loads(normalize_completion('["甲","乙","甲"]', 2)), ["甲", "乙", "甲"])
@@ -155,6 +182,11 @@ class ValidationHTTP(unittest.TestCase):
             (question("multiple"), "D", 502),
             (question("completion", "", "___ 和 ___"), '["甲",', 502),
             (question("completion", "", "___ 和 ___", blank_count=2), '["甲"]', 502),
+            (question(" Completion ", "", "见图", blank_count=2), '["甲"]', 502),
+            (question("FILL_IN_BLANK", "", "见图", blank_count=2), '["甲"]', 502),
+            (question("填空题", "", "见图", blank_count=2), '["甲"]', 502),
+            (question("填空", "", "见图", blank_count=2), '["甲"]', 502),
+            (question("填空题", "", "___ 和 ___", blank_count=True), '["甲"]', 200),
             (question("completion", "", "___ 和 ___"), '["甲"]', 200),
         ):
             with self.subTest(data=data, raw=raw):

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import unittest
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,8 +63,8 @@ class ModelCatalog(unittest.TestCase):
 
     def test_genai_first_page_query_auth_and_gateway_formats(self):
         p = replace(self.p, protocol="genai", auth="query", key="a+b&c",
-                    url=self.base + "/v1alpha/models/demo:streamGenerateContent?region=hk")
-        self.server.reply = 200, {"models": [{"name": "models/a"}, {"name": "models/b"}],
+                    url=self.base + "/v1alpha/models/demo:streamGenerateContent?region=hk&alt=sse")
+        self.server.reply = 200, {"models": [{"name": "models/a"}, {"name": "models/ocs-local"}, {"name": "models/b"}],
                                   "nextPageToken": "unused"}
         self.assertEqual(list_models(p, 5), ["a", "b"])
         (path, headers), = self.server.calls
@@ -89,3 +90,25 @@ class ModelCatalog(unittest.TestCase):
                 self.assertEqual(len(self.server.calls), 1)
         with patch("ocs_proxy.model_catalog.MAX_BYTES", 4), self.assertRaisesRegex(ProxyError, "过大"):
             list_models(self.p, 5)
+
+    def test_incomplete_and_slow_lists_are_not_accepted(self):
+        def partial(handler):
+            raw = b'["model"]'
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(raw) + 12))
+            handler.end_headers()
+            try:
+                if slow:
+                    for _ in range(12):
+                        handler.wfile.write(b" ")
+                        time.sleep(0.05)
+                handler.wfile.write(raw)
+            except OSError:
+                pass
+
+        with patch.object(CatalogHandler, "do_GET", partial):
+            for slow, code in ((False, 502), (True, 504)):
+                with self.subTest(slow=slow):
+                    with self.assertRaises(ProxyError) as raised:
+                        list_models(self.p, 0.25)
+                    self.assertEqual(raised.exception.status, code)

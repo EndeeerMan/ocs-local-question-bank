@@ -15,7 +15,8 @@ _SHORT_TYPES = {"short_answer", "shortanswer", "short-answer", "essay", "简答"
 _FILL_TYPES = {"fill_blank", "fill_in_blank", "填空", "填空题"}
 _SHORT_TASK = re.compile(r"简答题|问答题|论述题|名词解释|简述|简要(?:说明|回答|分析)|试述|论述|阐述|"
                          r"为什么|请(?:说明|分析|描述|解释|举例|谈谈)|谈谈|试分析|如何理解")
-_PREFIX = re.compile(r"^(?:[（(]\s*)?([A-Z])(?:\s*[.．、:：)）]\s*|\s+)")
+_PREFIX = re.compile(r"^(?:[（(]\s*)?([A-Z])(?:\s*([.．、:：)）])\s*|\s+)")
+_OPERATOR = re.compile(r"^[=<>≤≥≠≈≡∈∉⊂⊆⊃⊇∩∪→↔∥⊥+*/×÷−-]")
 _FULL_WIDTH = str.maketrans("ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ", ascii_uppercase)
 
 
@@ -25,6 +26,12 @@ def _options(raw, *, strict=False):
     labels = [_PREFIX.match(line.translate(_FULL_WIDTH)) for line in lines]
     letters = "".join(m[1] for m in labels if m)
     if len(letters) > 1 and labels[0] and ascii_uppercase.startswith(letters):
+        # A > B、B > A 中的字母是表达式的一部分。只有空格而没有标点的
+        # 标签如果还夹着普通文字行，也无法可靠区分选项与续行。
+        spaced = [line[label.end():] for line, label in zip(lines, labels) if label and not label[2]]
+        if spaced and (any(_OPERATOR.match(t) for t in spaced) or
+                       any(not label and _IMAGE.sub("", line).strip() for line, label in zip(lines, labels))):
+            return [] if strict else lines
         choices = []
         for line, label in zip(lines, labels):
             if label:
@@ -32,22 +39,24 @@ def _options(raw, *, strict=False):
             else:
                 choices[-1] += "\n" + line
         return choices
-    if strict and letters:
-        # 标签跳号或顺序不明时可以继续排版，但不能据此判定答案越界。
+    if any(label and label[2] for label in labels) or (strict and letters):
+        # 已有明确标点却跳号、重号或乱序时，不能再套一层从 A 开始的新编号。
         return []
     # 无连续标签时不能把英文句首的冠词 A 当作选项字母删除。
     return lines
 
 
 def validate_choice(kind, options, text):
-    """不改写答案，仅在选项数量和字母含义都明确时拒绝异常回复。"""
+    """仅在选项和字母含义明确时返回 OCS 能识别的编号，否则保留原文。"""
     name = _CHOICES.get(kind.strip().lower())
     text = text.strip()
     if not name or not options or len(text) > 128:
         return
-    answer = normalize("NFKC", text).strip(" *\t\n\r`")
+    original = normalize("NFKC", text)
+    answer = original.strip(" *\t\n\r`")
     answer = re.sub(r"^(?:正确答案|参考答案|答案|答|answers?)\s*(?:为|是|:)+\s*", "", answer, flags=re.I)
-    answer = answer.strip(" *\t\n\r`").rstrip("。.").strip()
+    answer = answer.strip(" *\t\n\r`").rstrip("。.").strip(" *\t\n\r`")
+    values = None
     if answer.startswith("["):
         try:
             values = json.loads(answer)
@@ -65,9 +74,15 @@ def validate_choice(kind, options, text):
     if not 2 <= len(items) <= len(ascii_uppercase):
         return
     # OCS 优先进行选项文本匹配。DNA、AB、X 等可能正是用户要求的原文。
-    folded = answer.casefold()
-    if any(normalize("NFKC", item.strip()).casefold() == folded for item in items):
+    option_text = {normalize("NFKC", item.strip()).casefold() for item in items}
+    if original.casefold() in option_text or answer.casefold() in option_text:
         return
+    if name == "多选题":
+        # OCS 可按 JSON 数组或分隔符逐项匹配原文。例如 X、Y 是公式中的变量，
+        # 分别出现在选项 A 和 B 时，不能把 ["X","Y"] 当作越界的字母编号。
+        parts = values if values is not None else re.split(r"[#;|]+", answer)
+        if len(parts) > 1 and all(part.strip().casefold() in option_text for part in parts):
+            return
     labels = ascii_uppercase[:len(items)]
     letters = re.findall("[A-Z]", answer.upper())
     if any(letter not in labels for letter in letters):
@@ -80,6 +95,24 @@ def validate_choice(kind, options, text):
         raise ValueError(f"模型返回的选项超出本题范围（A 至 {labels[-1]}），已跳过。")
     if name == "单选题" and len(letters) > 1:
         raise ValueError("单选题返回了多个选项，已跳过。")
+    # OCS 的纯字母回退要求升序、无重复且最多 8 个字母。分隔明确时可以
+    # 按选项顺序整理，连写但无序的英文单词则不能擅自拆成多个答案。
+    if len(letters) > 8 or len(set(letters)) != len(letters) or (compact and letters != sorted(letters)):
+        return
+    return "".join(sorted(letters))
+
+
+def _valid_hint(hint):
+    return type(hint) is int and 1 <= hint <= 100
+
+
+def has_explicit_blank_count(context, count):
+    """只有明确的填空类型和有效的答题框数量可用于硬性校验。"""
+    kind, hint = context.get("type"), context.get("blank_count")
+    if not isinstance(kind, str) or not _valid_hint(hint) or hint != count:
+        return False
+    kind = kind.strip().lower()
+    return kind == "completion" or kind in _FILL_TYPES
 
 
 def _kind(kind, title, options, hint):
@@ -124,7 +157,7 @@ def layout_question(fields, content, hint, target):
     """原变量留给自定义模板，只改发往上游的用户图文。返回是否按数组回填及预计项数。"""
     kind = fields["type"].strip().lower()
     title, options = fields["title"].strip(), fields["options"].strip()
-    if type(hint) is not int or not 1 <= hint <= 100:
+    if not _valid_hint(hint):
         hint = None
     name = _kind(kind, title, options, hint)
     fields["blank_count"] = "未提供"

@@ -87,6 +87,29 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(reply["incomplete_details"]["reason"], "max_output_tokens")
         self.assertEqual(reply["status"], "incomplete")
 
+    def test_partial_replies_are_not_marked_as_successful_stops(self):
+        partial = {"type": "message", "status": "incomplete",
+                   "content": [{"type": "output_text", "text": "private-fragment"}]}
+        for protocol, body in (
+            ("responses", {"output_text": "private-fragment", "status": "incomplete"}),
+            ("responses", {"output_text": "private-fragment", "status": "in_progress"}),
+            ("responses", {"status": "completed", "output": [partial]}),
+            ("anthropic", {"content": [{"type": "text", "text": "private-fragment"}], "stop_reason": "tool_use"}),
+            ("genai", {"candidates": [{"content": {"parts": [{"text": "private-fragment"}]},
+                                       "finishReason": "OTHER"}]}),
+        ):
+            with self.subTest(protocol=protocol, body=body):
+                with self.assertRaises(ValueError) as error:
+                    convert_response(body, "chat", protocol, "test")
+                self.assertNotIn("private-fragment", str(error.exception))
+
+    def test_known_incomplete_reasons_survive_conversion(self):
+        for reason, expected in (("max_output_tokens", "length"), ("content_filter", "content_filter")):
+            data = {"status": "incomplete", "output_text": "片段", "incomplete_details": {"reason": reason}}
+            choice, = convert_response(data, "chat", "responses", "test")["choices"]
+            self.assertEqual(choice["finish_reason"], expected)
+            self.assertEqual(choice["message"]["content"], "片段")
+
     def test_usage_aliases_and_reported_total_are_not_added_twice(self):
         data = {"choices": [{"message": {"content": "A"}}],
                 "usage": {"prompt_tokens": 12, "input_tokens": 12, "completion_tokens": 7,

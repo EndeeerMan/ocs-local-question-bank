@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from ocs_proxy.proxy import Proxy, ProxyError, check_provider
 from ocs_proxy.settings import Provider, Settings
+from ocs_proxy.tokens import reply_tokens
 from test_native_ocs import reply
 import test_proxy
 from test_retry_http import Replies, UNAVAILABLE
@@ -28,6 +29,30 @@ def capture(protocol, *events):
 
 
 class UsageParsing(unittest.TestCase):
+    def test_envelope_does_not_hide_top_level_usage_or_cost(self):
+        for protocol, wrapper in (("responses", "response"), ("anthropic", "message")):
+            for nested in (None, {}, {"output_tokens": 5}):
+                with self.subTest(protocol=protocol, nested=nested):
+                    data = {wrapper: {"id": "demo", "usage": nested},
+                            "usage": {"input_tokens": 2, "output_tokens": 5, "cost_usd": 0.125}}
+                    row = capture(protocol, data)
+                    self.assertEqual(counts(row), (2, 5, None, 7))
+                    self.assertEqual(row.cost_usd, 0.125)
+                    self.assertEqual(reply_tokens(data, protocol)[:4], counts(row))
+
+    def test_sse_and_reports_use_one_snapshot_with_nested_fields_taking_priority(self):
+        for protocol, wrapper in (("responses", "response"), ("anthropic", "message")):
+            with self.subTest(protocol=protocol):
+                meter = UsageCapture(protocol)
+                data = {"usage": {"input_tokens": 17, "output_tokens": 10, "cost_usd": 0.1},
+                        wrapper: {"usage": {"output_tokens": 3, "cost_usd": 0}}}
+                event = b"data: " + json.dumps(data).encode() + b"\n\n"
+                meter.feed(event + event)
+                row = meter.finish(Settings([Provider()]), "demo", "API")
+                self.assertEqual(counts(row), (17, 3, None, 20))
+                self.assertEqual(row.cost_usd, 0)
+                self.assertEqual(reply_tokens(data, protocol)[:4], counts(row))
+
     def test_openai_aliases_and_subtotals_are_not_added_twice(self):
         chat = capture("chat", {"usage": {
             "prompt_tokens": 12, "input_tokens": 12, "completion_tokens": 7, "output_tokens": 7,
@@ -81,6 +106,29 @@ class UsageParsing(unittest.TestCase):
         row = meter.finish(Settings([Provider()]), "demo", "API")
         self.assertEqual(counts(row), (None, None, None, 8))
         self.assertFalse(meter.data or meter.line)
+
+    def test_sse_bom_and_line_endings_across_chunks(self):
+        for bom, end in ((b"\xef\xbb\xbf", b"\n"), (b"", b"\r"), (b"\xef\xbb\xbf", b"\r\n")):
+            with self.subTest(bom=bom, end=end):
+                stream = bom + end.join([
+                    b'data: {"usage":{"input_tokens":7}}', b"",
+                    b'data: {"usage":', b'data: {"output_tokens":4}}', b"", b"",
+                ])
+                meter = UsageCapture("anthropic")
+                for byte in stream:
+                    meter.feed(bytes([byte]))
+                row = meter.finish(Settings([Provider()]), "demo", "API")
+                self.assertEqual(counts(row), (7, 4, None, 11))
+
+    def test_cost_only_event_and_json_fallback_keep_actual_total(self):
+        for sse in (True, False):
+            with self.subTest(sse=sse):
+                meter = UsageCapture("chat")
+                amount = b'{"totalCostUsd":0.125}'
+                meter.feed(b"data: " + amount + b"\n\n" if sse else amount, sse)
+                row = meter.finish(Settings([Provider()]), "demo", "API")
+                self.assertEqual(row.cost_usd, 0.125)
+                self.assertIsNone(row.total_tokens)
 
     def test_stream_returning_json_and_label_privacy(self):
         config = Settings([Provider(name="测试 local-pass", key="up+secret",

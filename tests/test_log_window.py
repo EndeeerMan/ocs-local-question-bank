@@ -120,6 +120,91 @@ class LogWindowTests(unittest.TestCase):
         app.log_window.withdraw()
         self.assertEqual(app.log_window.current, 1)
 
+    def test_review_filter_and_summary_keep_original_question(self):
+        app, win = self.app, self.win
+        for changes in ({}, {"warnings": "模糊字形"}, {"skipped": 2},
+                        {"warnings": "模糊字形", "status": 502, "error": "连接超时"}):
+            app.reports.add(replace(self.report, **changes))
+        win._refresh()
+        self.assertEqual([label["text"].strip() for label in win.counts.values()],
+                         ["正常  1", "需核对  2", "失败  1"])
+        self.assertIn("失败", win.badge["text"])
+        self.assertTrue(win.view.text.tag_ranges("error"))
+        win.filter.set("需核对")
+        win._filter()
+        self.assertEqual(win.rows.get_children(), ("3", "2"))
+        self.assertIn("需核对", win.badge["text"])
+        self.assertIn("有 2 张图片未发送", win.view.text.get("1.0", "end"))
+        win.query.set("模糊字形")
+        self.assertEqual(win.current, 2)
+        self.assertIn("review", win.rows.item("2", "tags"))
+        self.assertIn("看图判断", win.rows.set("2", "title"))
+        self.assertNotIn("【单选题】", win.rows.set("2", "title"))
+        self.assertIn(self.report.question, win.view.text.get("1.0", "end"))
+        self.assertTrue(win.view.text.tag_ranges("warning"))
+        win.query.set("")
+        win.filter.set("成功")
+        win._filter()
+        self.assertEqual(win.rows.get_children(), ("3", "2", "1"))
+
+    def test_list_preserves_viewport_and_measures_only_new_entries(self):
+        win, app = self.win, self.app
+        win.attributes("-alpha", 0)
+        win.deiconify()
+        for n in range(200):
+            app.reports.add(replace(self.report, question=f"题号 {n}", images=()))
+        win._refresh()
+        app.root.update()
+        tree = win.rows
+        tree.yview_moveto(.48)
+        app.root.update()
+        top = tree.get_children()[round(tree.yview()[0] * 200)]
+        app.reports.add(replace(self.report, question="【〔待核字〕】需要保留的内容"))
+        with patch.object(win, "_row_values", wraps=win._row_values) as measure:
+            win._refresh()
+            measure.assert_called_once_with("201")
+        app.root.update()
+        self.assertEqual(tree.get_children()[round(tree.yview()[0] * 200)], top)
+        self.assertEqual(win.current, 200)
+        self.assertIn("〔待核字〕", tree.set("201", "title"))
+        self.assertFalse(tree.exists("1"))
+        for box in (win.filter, win.scope):
+            box.event_generate("<MouseWheel>", delta=-120)
+            self.assertEqual(box.current(), 0)
+        self.assertFalse(win.local)
+
+    def test_activity_scroll_selection_and_original_text_survive_eviction(self):
+        win, app = self.win, self.app
+        win.attributes("-alpha", 0)
+        win.deiconify()
+        win.pages.select(1)
+        for i in range(200):
+            app.history.append(f"消息 {i}" if i else "首条\n跨行消息")
+        win._messages()
+        app.root.update()
+        text = win.activity
+        text.yview_moveto(.4)
+        text.tag_add("sel", "86.0", "86.end")
+        app.root.update()
+        first = text.get("@0,0 linestart", "@0,0 lineend")
+        selected = text.get("sel.first", "sel.last")
+        for status, dropped in ((200, 0), (200, 1), (502, 0)):
+            app.history.append(f"2026-12-01 10:20:00    {status}   chat → 模拟站点    1.23 s    转换 2 · 跳过 {dropped}")
+        win._messages()
+        app.root.update()
+        self.assertEqual(text.get("@0,0 linestart", "@0,0 lineend"), first)
+        self.assertEqual(text.get("sel.first", "sel.last"), selected)
+        self.assertEqual(text.get("1.0", "end-1c"), "\n".join(app.history))
+        for tag in ("ok", "failed", "review", "stamp", "time"):
+            self.assertTrue(text.tag_ranges(tag), tag)
+        win.latest.invoke()
+        app.root.update()
+        app.history.append("最新消息")
+        win._messages()
+        app.root.update()
+        self.assertEqual(text.yview()[1], 1)
+        self.assertEqual(text["state"], "disabled")
+
     def test_warning_save_and_clear_reports_keeps_messages(self):
         app, win = self.app, self.win
         log = app.journal

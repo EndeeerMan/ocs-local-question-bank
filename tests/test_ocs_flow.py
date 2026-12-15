@@ -3,12 +3,14 @@ import base64
 from functools import partial
 import json
 import shutil
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from ocs_proxy.question_images import prepare_ocs_images
 from ocs_proxy.template import build_template
+from test_completion import WORKER
 import test_native_ocs as native
 import test_proxy
 
@@ -54,6 +56,44 @@ class TemplateFlow(unittest.TestCase):
 
 
 class OCSFlow(TemplateFlow):
+    @unittest.skipUnless((WORKER / "utils.ts").is_file(), "需要本地 OCS 源码")
+    def test_wrapped_choices_reach_ocs_letter_resolver(self):
+        received = []
+        cases = [("single", "答案：B"), ("single", "（Ｂ）"),
+                 ("multiple", '["A","C"]'), ("multiple", "ＡＣ")]
+        for source, (kind, raw) in zip(native.ROUTES, cases, strict=True):
+            env = {"type": kind, "title": "选择季节", "options": "春季\n夏季\n秋季\n冬季"}
+            item, = json.loads(build_template(self.http.port, "local-token", source, "demo"))
+            request, _ = native.run_wrapper(item, [], env)
+            self.http.use(source)
+            response = self.call_target(item, request, source, raw)
+            _, (result,) = native.run_wrapper(item, [response], env)
+            received.append(result[1])
+        script = r"""
+            import {readFileSync} from 'node:fs';
+            import {stripTypeScriptTypes} from 'node:module';
+            const [source, answers] = JSON.parse(readFileSync(0, 'utf8'));
+            const code = stripTypeScriptTypes(source.replace(/^import .+;$/gm, ''));
+            const {resolvePlainAnswer} = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+            process.stdout.write(JSON.stringify(answers.map(resolvePlainAnswer)));
+        """
+        source = (WORKER / "utils.ts").read_text(encoding="utf-8-sig")
+        run = subprocess.run(["node", "--input-type=module", "-e", script], input=json.dumps([source, received]),
+                             capture_output=True, encoding="utf-8", timeout=10, check=True)
+        self.assertEqual(json.loads(run.stdout), ["B", "B", "AC", "AC"])
+
+    def test_inequalities_in_different_blanks_survive_the_exported_handler(self):
+        env = {"type": "completion", "title": "填写 __ 和 __"}
+        for source in native.ROUTES:
+            with self.subTest(source=source):
+                item, = json.loads(build_template(self.http.port, "local-token", source, "demo"))
+                body, _ = native.run_wrapper(item, [], env)
+                self.http.use(source)
+                reply = self.call_target(item, body, source, '["x<y","u>v"]')
+                _, (result,) = native.run_wrapper(item, [reply], env)
+                self.assertIsNotNone(result)
+                self.assertEqual(json.loads(result[1]), ["x<y", "u>v"])
+
     def test_exported_templates_after_switching(self):
         http = self.http
         fetch = Mock(return_value=("image/png", b"\x89PNG\r\n\x1a\n" + bytes(8)))

@@ -8,7 +8,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass
 
-from .content import _image_fields, _last_user, text_part
+from .content import _image_fields, _is_text_part, _last_user, text_part
 from .images import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES, _embed, _image_url, download_image
 from .question_layout import _CHOICES, _IMAGE, _options
 from .questions import question_fields
@@ -121,7 +121,7 @@ def _downloads(urls, referer, until, fetch):
             yield index, value
 
 
-def _owners(data, question):
+def _owners(info):
     """与题面排版共用选项拆分规则。绝不直接把第 N 张图当作第 N 个选项。"""
     owners = {}
 
@@ -131,7 +131,6 @@ def _owners(data, question):
             if owner not in labels:
                 labels.append(owner)
 
-    _, info = question_fields(data, question)
     kind, options = info["type"].strip().lower(), info["options"]
     record(info["title"], "题干")
     if options and "[图片" in options:
@@ -142,6 +141,37 @@ def _owners(data, question):
         else:
             record(options, "选项" if kind in _CHOICES else "补充材料")
     return owners
+
+
+def _restore_labels(content, source, context, fields, owners):
+    """下载前按原始附件检查旧题库，不能用删去坏图后的数量反推编号。"""
+    if not owners or not content:
+        return
+
+    # 和 user_content 使用同样的文字块判定，空白排版不参与旧版附件计数。
+    content[:] = [p for p in content if not (
+        isinstance(p, dict) and _is_text_part(p, source) and isinstance(p.get("text"), str)
+        and not p["text"].strip()
+    )]
+
+    def header():
+        return text_part("\n".join(fields[key] for key in ("type", "title", "options") if fields[key]), source)
+
+    # 只有附件和结构化题面时，先恢复题面，避免首个标签被当成题面覆盖。
+    question = fields["question"].strip()
+    if not question:
+        content.insert(0, header())
+
+    # 题干本身也可能就是 [图片1]。已有的其他编号不能改成 [图片1]。
+    marker = _IMAGE.fullmatch(question)
+    if (len(content) == len(owners) + 1 and (not marker or question == "[图片1]")
+            and isinstance(content[0], dict) and "text" in content[0]
+            and all(isinstance(p, dict) and "text" not in p for p in content[1:])
+            and all(f"[图片{n}]" in owners for n in range(1, len(owners) + 1))):
+        content[1:] = [part for n, image in enumerate(content[1:], 1)
+                       for part in (text_part(f"[图片{n}]", source), image)]
+    elif marker and "title" in context:
+        content.insert(0, header())
 
 
 def prepare_ocs_images(data, source, referer, *, deadline, fetch=None):
@@ -156,18 +186,9 @@ def prepare_ocs_images(data, source, referer, *, deadline, fetch=None):
 
     question = next((p["text"] for p in content if isinstance(p, dict)
                      and isinstance(p.get("text"), str) and p["text"].strip()), "")
-    owners = _owners(data, question)
-    # 对旧题库无标签的纯附件，只有数量和全部编号都匹配时才能恢复编号。
-    start = int(bool(content and isinstance(content[0], dict) and "text" in content[0]))
-    if (owners and len(content) == len(owners) + start
-            and all(isinstance(p, dict) and "text" not in p for p in content[start:])
-            and all(f"[图片{n}]" in owners for n in range(1, len(owners) + 1))):
-        if not start:
-            _, fields = question_fields(data, "")
-            question = "\n".join(fields[key] for key in ("type", "title", "options") if fields[key])
-            content.insert(0, text_part(question, source))
-        content[1:] = [part for n, image in enumerate(content[1:], 1)
-                       for part in (text_part(f"[图片{n}]", source), image)]
+    context, fields = question_fields(data, question)
+    owners = _owners(fields)
+    _restore_labels(content, source, context, fields, owners)
 
     labels, errors, urls = {}, {}, []
     attached = set()
@@ -216,7 +237,16 @@ def prepare_ocs_images(data, source, referer, *, deadline, fetch=None):
                     errors[rest] = _TOTAL_LIMIT
                 break
     if errors:
-        content[:] = [part for index, part in enumerate(content) if index not in errors]
+        kept = []
+        for index, part in enumerate(content):
+            if index in errors:
+                continue
+            # 删除坏图后，无编号的余图既不能继承前一张的标签，也不能因
+            # 剩余数量恰好吻合而在排版时被重新编号。
+            if owners and index in labels and labels[index] not in owners:
+                kept.append(text_part("附图（原编号不明）", source))
+            kept.append(part)
+        content[:] = kept
 
     issues = []
     skipped = 0

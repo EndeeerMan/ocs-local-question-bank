@@ -57,6 +57,23 @@ class OCSRequestTests(unittest.TestCase):
             format_reply({"choices": [{"message": {"content": '["1"]'}, "finish_reason": "length"}]},
                          "genai", "chat", True, 2)
 
+    def test_completion_array_after_answer_prefix(self):
+        for prefix in ("答案是：", "正确答案为 ", "**答案：** ", "**答案**："):
+            with self.subTest(prefix=prefix):
+                reply = format_reply({"output_text": prefix + '["甲","乙"]'}, "responses", "responses", True, 2)
+                self.assertEqual(json.loads(reply["output_text"]), ["甲", "乙"])
+                with self.assertRaisesRegex(ValueError, "JSON"):
+                    format_reply({"output_text": prefix + '["甲",'}, "responses", "responses", True, 2)
+        for raw in ("[1,,2]", '[null,"乙"'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "JSON"):
+                format_reply({"output_text": raw}, "responses", "responses", True, 2)
+
+    def test_bold_json_preserves_math_operators(self):
+        for raw in ('**答案：["x**2","y"]**', '答案：**["x**2","y"]**', '**["x**2","y"]**'):
+            with self.subTest(raw=raw):
+                reply = format_reply({"output_text": raw}, "responses", "responses", True, 2)
+                self.assertEqual(json.loads(reply["output_text"]), ["x**2", "y"])
+
     def test_unknown_completion_and_single_answer_with_punctuation(self):
         data = {"messages": [{"role": "user", "content": "unknown\n填空题 ___"}]}
         _, blank, count, _ = make_request(Provider(), "chat", data)

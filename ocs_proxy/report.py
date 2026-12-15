@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from . import APP_NAME, CONTENT_FIELDS, PROTOCOLS
 from .bridge import reply_text
+from .questions import content_turn_index
 from .tokens import reply_tokens
 
 
@@ -45,6 +46,10 @@ class QuestionReport:
     retries: str = ""
     diagnostics: str = ""
     warnings: str = ""
+
+    @property
+    def needs_review(self):
+        return not self.error and bool(self.warnings or self.skipped > 0)
 
     @property
     def size(self):
@@ -170,10 +175,12 @@ def _picture(part, label, index):
     return Picture(label or f"附图 {index}", mime, raw), {**part, key: value}
 
 
-def _request(payload, protocol, clean):
+def _request(payload, provider, clean):
+    protocol = provider.protocol
     field, key = CONTENT_FIELDS[protocol]
+    question_index = content_turn_index(protocol, provider.ocs_bodies.get(protocol, {}))
     turns, pictures, question = [], [], ""
-    for turn in payload[field]:
+    for index, turn in enumerate(payload[field]):
         if not isinstance(turn, dict) or not isinstance(turn.get(key), list):
             turns.append(turn)
             continue
@@ -187,7 +194,8 @@ def _request(payload, protocol, clean):
             parts.append(part)
             text = part.get("text") if isinstance(part, dict) else None
             previous = text.strip() if isinstance(text, str) else ""
-        if turn.get("role") == "user" and parts and isinstance(parts[0], dict):
+        if (turn.get("role") == "user" and (question_index is None or index == question_index)
+                and parts and isinstance(parts[0], dict)):
             question = clean(str(parts[0].get("text", "")))
         turns.append({**turn, key: parts})
     preview = _redact({**payload, field: turns}, clean)
@@ -229,7 +237,7 @@ class QuestionTrace:
         clean = _cleaner(config)
         question, images, body = "", (), ""
         if self.payload is not None:
-            question, images, body = _request(self.payload, provider.protocol, clean)
+            question, images, body = _request(self.payload, provider, clean)
         if not question and isinstance(self.context, dict):
             question = clean("\n".join(v for k in ("type", "title", "options")
                                        if isinstance(v := self.context.get(k), str)))
@@ -244,43 +252,74 @@ class QuestionTrace:
 
 
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
-_STYLE = """
+HTML_BASE_STYLE = """
+:root{--ink:#182d49;--muted:#536883;--blue:#1d56b5;--line:#dbe5f2;--soft:#f4f8ff;
+  --green:#096445;--red:#a32c36;--amber:#884b06}
 *{box-sizing:border-box}
-body{margin:auto;max-width:1024px;padding:32px 24px 48px;background:#f3f6fc;color:#172538;
-  font:16px/1.7 "Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
-header,.row,figcaption{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-header{color:#627086;font-size:14px;border-bottom:1px solid #e2e8f0;padding-bottom:12px}
-header strong{color:#3268d5;font-size:18px}
+body{margin:auto;max-width:1080px;padding:32px 24px 48px;background:#eff5fd;color:var(--ink);
+  font:16px/1.7 "Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 h1,h2,p,dl,dd,figure,pre{margin:0}
-h1{font-size:clamp(23px,4vw,29px);line-height:1.3}
-.row{margin:23px 0 16px}
-.status{font-size:14px;font-weight:600;border-radius:20px;padding:3px 13px;background:#d9f2e9;color:#00634f}
-.failed{background:#ffe4df;color:#982d22}
-h2,summary{font-size:18px;line-height:1.5;font-weight:600}
-h2{margin:25px 0 10px}
-dl,.paper,figure,details,aside{background:#fff;border:1px solid #e2e8f0;border-radius:20px}
-dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 22px;padding:18px 20px}
-dt,small,figcaption,.hint{color:#627086;font-size:14px}
-dd{font-weight:600;font-variant-numeric:tabular-nums}
+header,.headline{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap}
+header{font-size:14px;color:var(--muted);border-bottom:1px solid var(--line);padding-bottom:12px}
+header strong{font-size:17px;color:var(--blue)}
+.headline{margin:20px 0 16px}
+h1{font-size:clamp(23px,4vw,30px);line-height:1.3}
+.card{background:white;border:1px solid var(--line);border-radius:16px}
+.hint,small{font-size:14px;color:var(--muted)}
+.status{display:inline-block;font-weight:600;font-size:14px;line-height:1.5;padding:4px 12px;border-radius:16px;
+  color:var(--green);background:#e0f5eb}
+.status.failed{color:var(--red);background:#ffe7e9}
+.status.review{color:var(--amber);background:#fff0ce}
+:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+@media screen and (max-width:720px){body{padding:16px 12px 28px}.headline{margin:16px 0 12px}}
+@media print{
+  body{max-width:none;padding:0;background:white;font-size:10pt}
+  .headline{margin:10pt 0}h1{font-size:18pt}
+  .card{border-radius:0}.status{border:1px solid currentColor;font-size:9pt;padding:1pt 6pt}
+  header,small,.hint{font-size:9pt}
+}
+"""
+
+_STYLE = HTML_BASE_STYLE + """
+main,.answers{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.card{padding:20px 22px;min-width:0}
+dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 22px}
+dt,figcaption{font-size:14px;color:var(--muted)}
+dd{font-weight:600}
 .wide{grid-column:span 2}
-.paper,aside{padding:16px 20px;white-space:pre-wrap}
-.question{font-size:17px}
-aside{margin-top:14px;color:#923526;border-color:#ebc1b7;background:#fff7f4}
-.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:12px}
-figure{padding:14px;min-width:0;break-inside:avoid}
-figure:first-child,.stem{grid-column:1/-1}
-figcaption{font-weight:600;color:#245bc5}
+.wide:last-child{grid-column:1/-1;display:flex;align-items:baseline;gap:4px 14px;flex-wrap:wrap;
+  border-top:1px solid var(--line);padding-top:12px}
+.copy,aside{white-space:pre-wrap}
+aside.card{padding:12px 18px;border-left:4px solid currentColor;color:var(--red)}
+aside.review{color:var(--amber)}
+h2{font-size:17px;line-height:1.5;margin-bottom:10px}
+.question,.result{font-size:17px}
+.answers{grid-template-columns:repeat(2,minmax(0,1fr))}
+.result{color:var(--blue);font-weight:600}
+.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:12px}
+figure{padding:12px;min-width:0;border:1px solid var(--line);border-radius:10px;break-inside:avoid}
+figure:only-child,.stem{grid-column:1/-1}
+figcaption{font-weight:600;color:var(--blue)}
 img{display:block;max-width:100%;height:auto;margin:12px auto 0}
-.result{border-color:#cceadf;color:#047857;font-size:18px;font-weight:600}
-.hint{margin:10px 0}
-details{margin:12px 0}
-summary{padding:14px 20px;cursor:pointer;color:#245bc5}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:16px 20px;border-top:1px solid #e1eaee;
+details{margin-top:14px;border:1px solid var(--line);border-radius:10px}
+summary{padding:12px 16px;font-weight:600;cursor:pointer;color:var(--blue)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;border-top:1px solid var(--line);
+  border-radius:0 0 10px 10px;background:var(--soft);tab-size:2;
   font:14px/1.65 Consolas,"Microsoft YaHei",monospace}
-small{display:block;margin-top:15px}
-@media(max-width:720px){body{padding:16px 12px}dl{grid-template-columns:repeat(2,minmax(0,1fr))}
-  dl,.paper,summary,pre,aside{padding:12px 14px}.gallery{grid-template-columns:1fr}}
-@media print{body{background:white;padding:0}h2,summary{break-after:avoid}}
+small{display:block;margin-top:14px}
+@media screen and (max-width:720px){
+  main,.answers{gap:12px}.answers,.gallery{grid-template-columns:minmax(0,1fr)}
+  dl{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .card,aside.card{padding:14px}summary,pre{padding:10px}
+}
+@media print{
+  main,.answers,.gallery{display:block}
+  .card,aside.card,figure{padding:9pt;margin-bottom:8pt}
+  dl{break-inside:avoid;gap:6pt 10pt}
+  h2,summary,figcaption{break-after:avoid}
+  h2,.question,.result{font-size:11pt}dt,pre,figcaption{font-size:9pt}
+  img{max-height:190mm;object-fit:contain}summary,pre{padding:6pt}
+}
 """
 
 
@@ -300,12 +339,25 @@ def _figure(picture):
     return f'<figure{layout}><figcaption>{label}</figcaption>{content}</figure>'
 
 
+def html_status(report, *, compact=False):
+    """单题页和目录共用状态。旧日志没有警告字段，仍可按跳过的图片数提醒。"""
+    upstream = report.upstream_status
+    if report.error or not 200 <= report.status < 300 or (upstream is not None and not 200 <= upstream < 300):
+        return '<span class="status failed">请求失败</span>'
+    if getattr(report, "warnings", "") or report.skipped > 0:
+        label = "需核对" if compact else "请求成功 · 需核对"
+        return f'<span class="status review">{label}</span>'
+    return '<span class="status">请求成功</span>'
+
+
+def _section(title, value, style=""):
+    classes = f"copy {style}" if style else "copy"
+    return f'<section class="card"><h2>{title}</h2><div class="{classes}">{_text(value)}</div></section>'
+
+
 def render_html(report) -> str:
     """仅在调用时生成页面，直接使用快照中已脱敏的 JSON，不写入文件。"""
     upstream = report.upstream_status
-    ok = (not report.error and 200 <= report.status < 300
-          and (upstream is None or 200 <= upstream < 300))
-    status = '<span class="status">请求成功</span>' if ok else '<span class="status failed">请求失败</span>'
     fields = [
         ("服务商", report.provider, True), ("模型", report.model, True),
         ("OCS 入口协议", PROTOCOLS.get(report.source, report.source), True),
@@ -321,17 +373,18 @@ def render_html(report) -> str:
         f'<div class="{"wide" if wide else "item"}"><dt>{label}</dt><dd>{_text(value)}</dd></div>'
         for label, value, wide in fields
     )
-    error = f'<aside><strong>失败提示</strong>\n{_text(report.error)}</aside>' if report.error else ""
+    error = f'<aside class="card"><strong>失败提示</strong>\n{_text(report.error)}</aside>' if report.error else ""
     retries = getattr(report, "retries", "")
     warnings = getattr(report, "warnings", "")
     diagnostics = getattr(report, "diagnostics", "")
     if warnings:
-        error += f'<aside><strong>需要核对</strong>\n{_text(warnings)}</aside>'
-    breakdown = f'<h2>耗时与费用</h2><div class="paper">{_text(diagnostics)}</div>' if diagnostics else ""
-    history = f'<h2>重试记录</h2><div class="paper">{_text(retries)}</div>' if retries else ""
+        error += f'<aside class="card review"><strong>需要核对</strong>\n{_text(warnings)}</aside>'
+    breakdown = _section("耗时与费用", diagnostics) if diagnostics else ""
+    history = _section("重试记录", retries) if retries else ""
     figures = "".join(_figure(picture) for picture in report.images)
-    gallery = f'<h2>附图 · 按发送顺序</h2><div class="gallery">{figures}</div>' if figures else ""
-    digest = f'<small>请求体 SHA-256　{_text(report.digest)}</small>' if report.digest else ""
+    gallery = (f'<section class="card"><h2>附图 · 按发送顺序</h2><div class="gallery">{figures}</div></section>'
+               if figures else "")
+    digest = f'<small>请求体 SHA-256　<code>{_text(report.digest)}</code></small>' if report.digest else ""
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -343,24 +396,25 @@ def render_html(report) -> str:
 </head>
 <body>
 <header><strong>{escape(APP_NAME)}</strong><span>开始时间　{_text(report.started)}</span></header>
+<div class="headline"><h1>图文请求实测报告</h1>{html_status(report)}</div>
 <main>
-<div class="row"><h1>图文请求实测报告</h1>{status}</div>
-<dl>{metadata}</dl>
+<dl class="card">{metadata}</dl>
 {error}
-<h2>发给模型的题目</h2>
-<div class="paper question">{_text(report.question)}</div>
+{_section("发给模型的题目", report.question, "question")}
 {gallery}
-<h2>模型原文</h2>
-<div class="paper">{_text(report.answer)}</div>
-<h2>返回 OCS 的答案</h2>
-<div class="paper result">{_text(report.ocs_answer)}</div>
+<div class="answers">
+{_section("模型原文", report.answer)}
+{_section("返回 OCS 的答案", report.ocs_answer, "result" if report.ocs_answer else "")}
+</div>
 {breakdown}
 {history}
+<section class="card">
 <h2>请求与响应</h2>
 <p class="hint">JSON 已脱敏，图片数据已缩写。报告保留题目、实际发送的图片与答案，分享前请检查内容。</p>
 <details open><summary>实际请求 JSON</summary><pre>{_text(report.request_json)}</pre></details>
 <details open><summary>返回 OCS 的响应 JSON</summary><pre>{_text(report.response_json)}</pre></details>
 {digest}
+</section>
 </main>
 </body>
 </html>"""

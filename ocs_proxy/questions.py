@@ -4,16 +4,19 @@ import math
 import re
 
 from . import CONTENT_FIELDS
-from .bridge import reply_text
+from .bridge import complete_text
 from .content import _last_user, user_content
 from .model_params import apply_model_params
-from .question_layout import layout_question, validate_choice
+from .question_layout import _CHOICES, layout_question, validate_choice
 
 
-_PREFIX = re.compile(r"^(?:参考答案|正确答案|填空答案|答案|回答|答案为|答|answers?)\s*[:：]\s*", re.I)
+_PREFIX = re.compile(
+    r"^(?:参考答案|正确答案|填空答案|答案|回答|答|answers?)"
+    r"(?:(?:为|是)?\s*[:：]\s*|(?:为|是)\s*(?=[\[{]))", re.I,
+)
 _LABEL = re.compile(
-    r"(?:^|(?<=\s))(?:(?:第\s*([0-9]+)\s*空|空\s*([0-9]+))\s*[:：、.]?"
-    r"|[（(](\d+)[)）]\s*[:：]?|(\d+)(?:[、)）:：]|\.(?!\d))|([①②③④⑤⑥⑦⑧⑨⑩]))\s*"
+    r"(?:^|(?<=\s)|(?<!^)[，,；;、]\s*)(?:(?:第\s*(\d+)\s*空|空\s*(\d+))\s*[:：、.．]?"
+    r"|[（(](\d+)[)）]\s*[:：]?|(\d+)(?:[、)）:：]|[.．](?!\d))|([①②③④⑤⑥⑦⑧⑨⑩]))\s*"
 )
 _BROKEN_ARRAY = "填空答案的 JSON 数组不完整或格式错误，已跳过以免错位。"
 
@@ -25,25 +28,38 @@ def _array_fragment(text, error):
             and re.match(r"\[|\.\w|\(|[+*]", text[error.pos:error.pos + 2])):
         # 例如 ["a", "b"][0] 是完整的表达式。
         return False
+    if re.fullmatch(r'\[\s*(?:-?\d|,)[0-9eE+.,\s-]*\]?', text):
+        # 闭合的 [1 0] 和 [1+2] 可能是向量、算式。缺右括号或出现空元素才按残缺数组处理。
+        return not text.endswith("]") or bool(re.search(r"[\[,]\s*[,\]]", text))
     return (
         re.match(r'^\[[0-9eE+.,\s-]*"', text)
         or re.match(r'^\{\s*"(?:answers?|答案)"\s*:', text)
-        or re.fullmatch(r'\[\s*-?\d[0-9eE+.,\s-]*(?:,\s*\])?', text)
+        or re.match(r'^\[\s*(?:null|true|false)\s*(?:,|$)', text)
         or re.fullmatch(r'"[^"\n]*"(?:\s*,\s*"[^"\n]*")*\s*\]', text)
     )
 
 
 def _numbered(text):
     # 允许“1、甲2、乙”和“（1）甲（2）乙”这样的紧连编号。
-    text = re.sub(r"(?<=[^\s\d.])(?=\d+、|[（(]\d+[)）]|[①②③④⑤⑥⑦⑧⑨⑩])", " ", text)
+    text = re.sub(r"(?<=[^\s\d.．])(?=\d+、|[（(]\d+[)）]|[①②③④⑤⑥⑦⑧⑨⑩])", " ", text)
     matches = list(_LABEL.finditer(text))
     if not matches or matches[0].start():
+        return None
+    # “1. 12:30”里的时间和“1:2”这样的比例可能是正文。
+    # 仍兼容从 1 开始的连续冒号编号，如“1:123；2:456”。
+    ratio = re.compile(r"\d+[:：]\d")
+    if not ratio.match(text):
+        matches = [m for m in matches if not (m[4] and ratio.match(text, m.start(4)))]
+    elif len(matches) == 1:
         return None
     pieces = []
     for i, match in enumerate(matches, 1):
         label = next(group for group in match.groups() if group)
         index = ord(label) - ord("①") + 1 if label in "①②③④⑤⑥⑦⑧⑨⑩" else int(label)
         if i != index:
+            # 同一格式从 1 开始却跳号或重复，不能再按行拆分并把后续答案前移。
+            if i > 1 and not ratio.match(text) and all(m.lastindex == matches[0].lastindex for m in matches):
+                raise ValueError("填空答案编号不连续，已跳过以免错位。")
             return None
         end = matches[i].start() if i < len(matches) else len(text)
         pieces.append(text[match.end():end].strip())
@@ -54,6 +70,11 @@ def _plain(text, expected):
     if expected == 1:
         # 简答的分点、段落、标点均属于同一输入框，保留原有编号。
         return [re.sub(r"^(?:第\s*1\s*空|空\s*1)\s*[:：、.]\s*", "", text)]
+    # “1、2、3”中的数字本身就是答案，先于“1、甲2、乙”的编号规则处理。
+    if "、" in text:
+        numbers = [s.strip() for s in text.split("、")]
+        if all(re.fullmatch(r"[+\-−]?\d+(?:[.．]\d+)?", n) for n in numbers):
+            return numbers
     numbered = _numbered(text)
     if numbered and len(numbered) > 1:
         return numbered
@@ -74,7 +95,19 @@ def _plain(text, expected):
 
 
 def normalize_completion(text: str, expected: int | None = None) -> str:
-    text = _PREFIX.sub("", text.strip()).strip()
+    text = text.strip()
+    # 只剥掉加粗的答案前缀或整个 JSON 外层，保留字符串中的 ** 运算符。
+    if text.startswith("**"):
+        label, close, rest = text[2:].partition("**")
+        unwrapped = label + rest
+        prefix = _PREFIX.match(unwrapped)
+        if close and prefix and prefix.end() >= len(label):
+            text = unwrapped
+    text = _PREFIX.sub("", text).strip()
+    if text.startswith("**") and text.endswith("**"):
+        inner = _PREFIX.sub("", text[2:-2].strip())
+        if inner.startswith(("[", "{")):
+            text = inner
     fence = re.fullmatch(r"\x60{3}(?:json|text)?\s*\n(.*?)\n?\x60{3}", text, re.I | re.S)
     if fence:
         text = fence[1].strip()
@@ -107,7 +140,8 @@ def normalize_completion(text: str, expected: int | None = None) -> str:
     answers = [str(p).strip() for p in parts]
     if any(re.search(r"<[a-z!/][^>]*>", part, re.I) for part in answers):
         raise ValueError("填空答案含 HTML，已跳过。")
-    return json.dumps(answers, ensure_ascii=False, separators=(",", ":"))
+    # 旧版题库先检查整段 JSON 再解析。避免把不同空的 x<y 和 u>v 连成 HTML 标签。
+    return json.dumps(answers, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
 
 
 PREVIOUS_PROMPT = """请结合题干、选项和所附图片作答。[图片N] 对应相同编号的图片。
@@ -152,6 +186,15 @@ def default_body(protocol):
     return body
 
 
+def content_turn_index(protocol, custom):
+    """定位模板中承载题目的用户消息。渲染后消息顺序不变。"""
+    field, key = CONTENT_FIELDS[protocol]
+    turns = custom.get(field)
+    if isinstance(turns, list):
+        return next((i for i, turn in enumerate(turns) if isinstance(turn, dict)
+                     and turn.get("role") == "user" and turn.get(key) == "{{content}}"), None)
+
+
 def validate_template(protocol, custom):
     if protocol not in CONTENT_FIELDS or not isinstance(custom, dict):
         raise ValueError("请求体应为 JSON 对象。")
@@ -166,13 +209,8 @@ def validate_template(protocol, custom):
     if "ocs_context" in custom:
         raise ValueError("ocs_context 仅供本机读取题目信息。")
     field, key = CONTENT_FIELDS[protocol]
-    if field in custom:
-        turns = custom[field]
-        if not isinstance(turns, list) or not any(
-            isinstance(turn, dict) and turn.get("role") == "user" and turn.get(key) == "{{content}}"
-            for turn in turns
-        ):
-            raise ValueError(f'请在 {field} 的 user 消息中保留 "{key}": "{{{{content}}}}"，以便传入全部图文。')
+    if field in custom and content_turn_index(protocol, custom) is None:
+        raise ValueError(f'请在 {field} 的 user 消息中保留 "{key}": "{{{{content}}}}"，以便传入全部图文。')
 
 
 def _clean_chapter_header(info, content):
@@ -209,7 +247,7 @@ def question_fields(data, question):
     context = data.get("ocs_context") or {}
     if not isinstance(context, dict):
         raise ValueError("OCS 题目信息格式错误。")
-    kind, _, rest = question.partition("\n")
+    kind, _, rest = question.replace("\r\n", "\n").partition("\n")
     if kind not in ("completion", "single", "multiple", "judgement", "unknown", "short_answer", "fill_blank"):
         kind, rest = "unknown", question
     info = {"type": kind, "title": rest, "options": ""}
@@ -219,16 +257,24 @@ def question_fields(data, question):
             raise ValueError("OCS 题目信息应为文本。")
         info[key] = value
     info["question"] = question
-    if "options" not in context and "title" not in context and kind in ("single", "multiple"):
-        # 早期题库只发「题型、单行题干、逐行选项」。
-        info["title"], _, info["options"] = rest.partition("\n")
+    if kind in ("single", "multiple") and _CHOICES.get(info["type"].strip().lower()) == _CHOICES[kind]:
+        # 旧题库只发「题型、单行题干、逐行选项」。只给了部分字段时，
+        # 必须与合并文本的完整前缀或后缀吻合，才能恢复另一部分。
+        if "options" not in context and "title" not in context:
+            info["title"], _, info["options"] = rest.partition("\n")
+        elif "options" not in context:
+            prefix = info["title"].replace("\r\n", "\n") + "\n"
+            if rest.startswith(prefix):
+                info["options"] = rest[len(prefix):]
+        elif "title" not in context and info["options"]:
+            info["title"] = rest.removesuffix("\n" + info["options"].replace("\r\n", "\n"))
     return context, info
 
 
 def context_for(data, content, target):
     question = next((p["text"] for p in content if "text" in p), "")
     context, info = question_fields(data, question)
-    if "type" in context and "title" in context:
+    if "type" in context and "title" in context and ("options" in context or not info["options"]):
         _clean_chapter_header(info, content)
     as_array, count = layout_question(info, content, context.get("blank_count"), target)
     return info, as_array, count
@@ -238,7 +284,7 @@ def validate_answer(data, source, text):
     """只检查明确的选项字母。沿用原题的选项顺序，不重复解码或增强图片。"""
     context = data.get("ocs_context") or {}
     question = ""
-    if "type" not in context or ("title" not in context and "options" not in context):
+    if "type" not in context or "options" not in context:
         content = _last_user(data, source)
         if isinstance(content, str):
             question = content
@@ -246,7 +292,7 @@ def validate_answer(data, source, text):
             question = next((part["text"] for part in content if isinstance(part, dict)
                              and isinstance(part.get("text"), str) and part["text"].strip()), "")
     _, fields = question_fields(data, question)
-    validate_choice(fields["type"], fields["options"], text)
+    return validate_choice(fields["type"], fields["options"], text) or text
 
 
 def make_request(provider, source, data):
@@ -284,20 +330,13 @@ def make_request(provider, source, data):
     return request, as_array, count, sum("text" not in part for part in content)
 
 
-def format_reply(data, source, target, as_array, count):
+def format_reply(data, source, target, as_array, count, *, request=None):
     """旧版题库和切换前复制的题库都按它们原先的协议收到最终文字。"""
-    text, reason = reply_text(data, target)
-    allowed = {"chat": ("stop",), "responses": (), "anthropic": ("end_turn", "stop_sequence"),
-               "genai": ("STOP",)}
-    if reason and reason not in allowed[target]:
-        raise ValueError("模型未完整作答，请检查输出上限或模型限制。")
-    if target == "responses" and (data.get("status", "completed") != "completed" or any(
-        isinstance(item, dict) and item.get("type") == "message" and item.get("status", "completed") != "completed"
-        for item in (data.get("output") or [])
-    )):
-        raise ValueError("模型尚未生成完整答案。")
+    text = complete_text(data, target)
     if as_array:
         text = normalize_completion(text, count)
+    elif request is not None:
+        text = validate_answer(request, source, text)
     if source == "chat":
         return {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
     if source == "responses":

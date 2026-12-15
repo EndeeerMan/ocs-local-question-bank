@@ -1,5 +1,6 @@
 """模拟 DNS、TCP 和 TLS，不打开真实套接字。"""
 from concurrent.futures import Future
+from contextlib import closing
 import http.client
 import socket
 import ssl
@@ -9,10 +10,31 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ocs_proxy import transport as ocs_connect
-from ocs_proxy.transport import connect_before
+from ocs_proxy.transport import connect_before, response_before
 
 
 class ConnectBefore(unittest.TestCase):
+    def test_timer_interrupt_is_a_timeout_even_when_clock_has_not_ticked(self):
+        # Windows 的 monotonic 可能尚未进入下一个时钟刻度，连接已被定时关闭。
+        def fake_timer(interval, callback, args=()):
+            def interrupt():
+                callback(*args)
+                if failure:
+                    raise failure
+                return closing(Mock())
+
+            conn.getresponse.side_effect = interrupt
+            return Mock()
+
+        with patch.object(ocs_connect, "connect_before"), patch.object(ocs_connect.threading, "Timer", fake_timer):
+            for failure in (ConnectionResetError(), None):
+                with self.subTest(failure=failure):
+                    conn = Mock(timeout=10)
+                    with self.assertRaises(TimeoutError):
+                        with response_before(conn, "GET", "/", {}, time.monotonic() + 1):
+                            self.fail("截止时间已到，不应再交付响应")
+                    conn.close.assert_called_once()
+
     def test_success_hands_back_open_connection_without_sending(self):
         conn = http.client.HTTPConnection("example.test", timeout=10)
         self.addCleanup(conn.close)

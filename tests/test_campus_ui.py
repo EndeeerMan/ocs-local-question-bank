@@ -237,6 +237,17 @@ class CampusWindowTests(unittest.TestCase):
         self.assertTrue(app.toggle_btn.winfo_ismapped())
         self.save.assert_called_once()
 
+    def test_save_inactive_redacts_its_own_key_from_log(self):
+        app = self.app
+        app.edit_provider(1)
+        app.key.set("sample-backup-credential")
+        app.name.set("备用 " + app.key.get())
+        app.commit(False)
+        self.assertEqual(app.config.active, 0)
+        self.assertIn("已保存 备用", app.history[-1])
+        self.assertIn("[已隐藏]", app.history[-1])
+        self.assertNotIn(app.config.providers[1].key, app.last["text"])
+
     def test_failed_save_keeps_editor_and_search_does_not_mutate_draft(self):
         app = self.app
         app.new()
@@ -268,6 +279,48 @@ class CampusWindowTests(unittest.TestCase):
         self.assertEqual(app.config.active, 7)
         self.assertEqual(app.config.current.name, "供应商 8")
         self.assertFalse(app.cards.rows)
+
+    def test_wheel_cannot_change_provider_when_the_form_fits(self):
+        app, root = self.app, self.root
+        root.maxsize(1800, 1500)
+        root.geometry("1300x1260")
+        app.edit_provider(0)
+        root.update()
+        self._settle(app.page.master)
+        self.assertEqual(app.viewport.yview(), (0, 1))
+        combos = list(children(app.viewport, ttk.Combobox))
+        self.assertEqual(len(combos), 3)
+        before = app._provider()
+        with patch("ocs_proxy.ui.messagebox.askyesno", return_value=False):
+            for combo in combos:
+                with self.subTest(field=combo.get()):
+                    app._select(0)
+                    app.model_box.configure(values=("vision", "other"))
+                    combo.event_generate("<MouseWheel>", delta=-120)
+                    root.update()
+                    self.assertEqual(app._provider(), before)
+        app.model_box.configure(values=("vision", "other"))
+        app.model_box.current(1)
+        self.assertEqual(app._provider().model, "other")
+
+    def test_wheel_does_not_edit_model_or_missing_image_settings(self):
+        for show in (self.app.edit_model, self.app.local_settings):
+            with self.subTest(dialog=show.__name__):
+                show()
+                dialog = self.root.grab_current()
+                try:
+                    self.root.update()
+                    combos = list(children(dialog, ttk.Combobox))
+                    self.assertTrue(combos)
+                    before = [combo.get() for combo in combos]
+                    for combo in combos:
+                        combo.event_generate("<MouseWheel>", delta=-120)
+                    self.root.update()
+                    self.assertEqual([combo.get() for combo in combos], before)
+                    combos[0].current(1)
+                    self.assertNotEqual(combos[0].get(), before[0])
+                finally:
+                    dialog.destroy()
 
     def test_wheel_scrolls_compact_form_without_changing_provider(self):
         app = self.app
@@ -382,6 +435,29 @@ class CampusWindowTests(unittest.TestCase):
             self._settle(host)
             place.assert_not_called()
         self.assertEqual((host.winfo_width(), host.winfo_height()), (width, height))
+
+    def test_compact_logs_preserve_question_space_and_full_request_details(self):
+        app = self.app
+        record = replace(example(), provider="长名称服务商" * 12, model="very-long-model-" * 12,
+                         usage="输入 12,345 · 输出 11 · 费用 ≈ $0.01", skipped=2)
+        app.reports.add(record)
+        app.logs()
+        win = app.log_window
+        win.attributes("-alpha", 0)
+        self.root.update()
+        self.assertTrue(win.paths_button.winfo_ismapped())
+        self.assertFalse(win.paths.winfo_ismapped())
+        self.assertGreaterEqual(win.view.text.winfo_height(), app.px(110))
+        self.assertTrue(win.heading["text"].endswith("…"))
+        content = win.view.text.get("1.0", "end")
+        for value in (record.model, record.provider, record.usage):
+            self.assertIn(value, content)
+        win.paths_button.invoke()
+        self.root.update()
+        self.assertTrue(win.folder_button.winfo_ismapped())
+        self.assertTrue(win.clear_menu.winfo_ismapped())
+        self.assertGreaterEqual(win.view.text.winfo_height(), app.px(70))
+        win.destroy()
 
     def test_close_log_cancels_queued_resize(self):
         self.app.logs()

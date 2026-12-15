@@ -4,12 +4,14 @@ import gc
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from ocs_proxy import usage
 from ocs_proxy.ui_controls import configure
 from ocs_proxy.usage import Usage, UsageStore, summarize
 from ocs_proxy.ui_usage import UsageWindow, _metric
@@ -164,3 +166,101 @@ class UsageWindowTests(unittest.TestCase):
         self.store.configure(self.store.directory / "empty")
         self._wait(lambda: not win.rows)
         self.assertEqual(win.summary.total.requests, 0)
+
+    def test_immediate_refresh_after_directory_change_resets_old_filters(self):
+        self.store.record(self.row)
+        win = self._open()
+        for box in (win.provider, win.model, win.status):
+            box.current(1)
+        win._filter()
+        self._wait(lambda: win.pending is None)
+        self.store.configure(self.store.directory / "other")
+        other = replace(self.row, provider="B", model="new", status=429)
+        self.store.record(other)
+        win.refresh()  # 用户在下一次定时轮询之前按 F5。
+        self._wait(lambda: win.pending is None)
+        self.assertEqual(win.rows, [other])
+        for box in (win.provider, win.model, win.status):
+            self.assertEqual(box.current(), 0)
+        self.assertNotIn("A", win.provider["values"])
+
+    def test_slow_old_query_cannot_keep_or_restore_old_directory(self):
+        self.store.record(self.row)
+        win = self._open()
+        started, release = Event(), Event()
+
+        def estimate(row):
+            if row.provider == "A":
+                started.set()
+                release.wait(8)
+            return .012
+
+        self.app.pricing.cost = estimate
+        win.refresh()
+        old = win.pending
+        try:
+            self.assertTrue(started.wait(2))
+            self.store.configure(self.store.directory / "other")
+            other = replace(self.row, provider="B")
+            self.store.record(other)
+            self._wait(lambda: win.pending is not old)
+            self.assertFalse(old.done())
+            self.assertFalse(win.rows or win.tree.get_children())
+            self.assertFalse(win.chart.find_withtag("bucket"))
+            self.assertNotIn("A", win.provider["values"])
+            self.assertTrue(win.clear_btn.instate(["disabled"]))
+        finally:
+            release.set()
+        self._wait(lambda: win.pending is None)
+        self.assertEqual(win.rows, [other])
+        self.assertTrue(win.clear_btn.instate(["!disabled"]))
+
+    def test_clear_cannot_target_a_directory_that_has_not_been_shown(self):
+        self.store.record(self.row)
+        win = self._open()
+        self.store.configure(self.store.directory / "other")
+        other = replace(self.row, provider="B")
+        self.store.record(other)
+        with patch("ocs_proxy.ui_usage.messagebox.askyesno", return_value=True) as ask:
+            win.clear_btn.invoke()  # 窗口还在显示 A，新目录不能被清空。
+            ask.assert_not_called()
+            self.assertTrue(win.clear_btn.instate(["disabled"]))
+            win.clear_btn.invoke()
+            ask.assert_not_called()
+        self._wait(lambda: win.pending is None)
+        self.assertEqual(win.rows, [other])
+        self.assertEqual(self.store.snapshot(0).result(timeout=3), [other])
+
+    def test_queued_clear_stays_in_original_directory_after_switch(self):
+        original = self.store.directory
+        self.store.record(self.row)
+        win = self._open()
+        started, release = Event(), Event()
+        execute = usage._execute
+
+        def delayed(path, action, value):
+            if action == "clear":
+                started.set()
+                release.wait(8)
+            return execute(path, action, value)
+
+        with patch.object(usage, "_execute", delayed), \
+                patch("ocs_proxy.ui_usage.messagebox.askyesno", return_value=True):
+            try:
+                win.clear_btn.invoke()
+                self.assertTrue(started.wait(2))
+                old = win.clearing
+                self.store.configure(original / "other")
+                other = replace(self.row, provider="B")
+                self.store.record(other)
+                win.refresh()
+                self.assertFalse(win.rows)
+                self.assertTrue(win.clear_btn.instate(["disabled"]))
+            finally:
+                release.set()
+            self.assertTrue(old.result(timeout=3))
+            self._wait(lambda: win.pending is None)
+        self.assertEqual(win.rows, [other])
+        self.assertTrue(win.clear_btn.instate(["!disabled"]))
+        self.store.configure(original)
+        self.assertEqual(self.store.snapshot(0).result(timeout=3), [])

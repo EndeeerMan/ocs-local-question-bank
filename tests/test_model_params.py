@@ -151,6 +151,15 @@ class ModelParamsHTTP(unittest.TestCase):
                 self.assertEqual(self.http.call(path, {**body, **wrap(protocol, override)})[0], 200)
                 self.assert_sent(protocol, override)
 
+    def test_responses_limit_uses_the_selected_chat_gateway_field(self):
+        for field in ("max_tokens", "max_completion_tokens"):
+            self.http.use(model_params={"chat": {"max_tokens": 321, "token_field": field}})
+            for options, expected in (({}, 321), ({"max_output_tokens": 73}, 73)):
+                with self.subTest(field=field, options=options):
+                    code, result = self.http.call(test_proxy.RESP, {"input": "问题", **options})
+                    self.assertEqual(code, 200, result)
+                    self.assert_sent("chat", {field: expected})
+
     def test_chat_legacy_limit_and_zero(self):
         self.http.use(model_params={"chat": {"temperature": 0, "max_tokens": 321, "token_field": "max_tokens"}})
         self.assertEqual(self.http.call()[0], 200)

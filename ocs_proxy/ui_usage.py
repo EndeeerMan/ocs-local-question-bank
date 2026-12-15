@@ -79,7 +79,7 @@ class UsageWindow(tk.Toplevel):
         self.minsize(min(width, px(825)), min(height, px(500)))
         self.geometry(f"{width}x{height}")
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="OCS-stats")
-        self.pending = self.clearing = self.timer = None
+        self.pending = self.clearing = self.timer = self.query = None
         self.summary, self.rows = None, []
         self.metric, self.tab, self.page = 2, 0, 0
         self._styles()
@@ -134,7 +134,8 @@ class UsageWindow(tk.Toplevel):
         top.grid(row=0, sticky="ew")
         symbol = icon(self.master, "\ue9d2", ACCENT, px(20))
         _label(top, "  用量统计", 14, INK, True, image=symbol, compound="left").pack(side="left")
-        self.clear_btn = ttk.Button(top, text="清空统计", command=self._clear, style="Usage.Delete.TButton")
+        self.clear_btn = ttk.Button(top, text="清空统计", command=self._clear, state="disabled",
+                                    style="Usage.Delete.TButton")
         self.clear_btn.pack(side="right")
         self.sync = ttk.Button(top, text="刷新", image=icon(self.master, "\ue72c", ACCENT, px(14)),
                                compound="left", command=self.refresh, style="Usage.Soft.TButton")
@@ -238,9 +239,12 @@ class UsageWindow(tk.Toplevel):
         self.empty = _label(tree, "正在读取统计…")
         self._tab_select(0)
 
-    def _range_changed(self):
+    def _reset_filters(self):
         for box in (self.provider, self.model, self.status):
             box.current(0)
+
+    def _range_changed(self):
+        self._reset_filters()
         self._filter()
 
     def _filter(self):
@@ -254,6 +258,14 @@ class UsageWindow(tk.Toplevel):
         return self.store.directory, self.period.current(), provider, model, int(status) if status else None
 
     def refresh(self):
+        if self.query and self.query[0] != self.store.directory:
+            # 手动刷新可能早于轮询。旧目录的清空操作已经绑定原路径，不再等它更新界面。
+            self.clearing = None
+            self.clear_btn.configure(state="disabled")
+            self.updated.configure(text="")
+            self._reset_filters()
+            self._show(summarize([], time.time(), self.period.current()))
+            self.empty.configure(text="正在读取统计…")
         if self.clearing:
             return
         if self.pending:
@@ -273,6 +285,8 @@ class UsageWindow(tk.Toplevel):
 
     def _poll(self):
         self.timer = None
+        if self.query[0] != self.store.directory:
+            self.refresh()
         if self.clearing and self.clearing.done():
             ok = self.clearing.result()
             self.clearing = None
@@ -294,12 +308,11 @@ class UsageWindow(tk.Toplevel):
                 else:
                     self.updated.configure(text="更新于 " + _clock(time.time()))
                     self._show(job.result())
+                    self.clear_btn.configure(state="normal")
         if not self.clearing and not self.pending:
             elapsed = time.monotonic() - self.last_refresh
             changed = self.version != (self.store.version, self.pricing.version)
-            if self.query[0] != self.store.directory:
-                self._range_changed()
-            elif (changed and elapsed >= 1) or elapsed >= 60:
+            if (changed and elapsed >= 1) or elapsed >= 60:
                 self.refresh()
         self.timer = self.after(60 if self.pending or self.clearing else 500, self._poll)
 
@@ -487,6 +500,11 @@ class UsageWindow(tk.Toplevel):
 
     def _clear(self):
         directory = self.store.directory
+        if self.query[0] != directory:
+            self.refresh()
+            return
+        if self.clear_btn.instate(["disabled"]):
+            return
         if not messagebox.askyesno("清空用量统计", f"永久删除以下目录中全部时段的用量统计？\n{directory}\n"
                                   "此操作不受筛选条件限制，题目报告和运行日志会保留。",
                                   parent=self, default="no"):

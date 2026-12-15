@@ -107,6 +107,15 @@ class ProxyTests(unittest.TestCase):
                     self.assertEqual(headers["anthropic-version"], "2023-06-01")
                 check_provider(p, 5)
 
+    def test_reserved_model_cannot_start_or_contact_provider(self):
+        p = replace(self.proxy.server.config.current, model="ocs-local")
+        with self.assertRaisesRegex(ValueError, "模型名"):
+            check_provider(p, 5)
+        self.assertFalse(self.up.received)
+        with self.assertRaisesRegex(ValueError, "模型名"):
+            self.proxy.apply(replace(self.proxy.server.config, providers=[p]))
+        self.assertEqual(self.proxy.server.config.current.model, "fixed")
+
     def test_custom_gateway(self):
         for auth in ("api-key", "query", "none"):
             self.use(url=self.base + "/deploy/{model}?ver=9", exact=True, auth=auth,
@@ -217,6 +226,16 @@ class ProxyTests(unittest.TestCase):
             self.assertEqual(body["error"]["code"], expected)
             self.assertNotIn("up+secret", str(body))
         self.assertNotIn("up+secret", str(self.logs))
+
+    def test_summary_redacts_provider_name_before_delivery_to_the_ui(self):
+        from queue import Queue
+        self.use(name="备用 up+secret", key="up+secret")
+        received = Queue()
+        with patch.object(self.proxy.server, "report", received.put):
+            self.assertEqual(self.call()[0], 200)
+            message = received.get(timeout=3)
+        self.assertIn("备用", message)
+        self.assertNotIn("up+secret", message)
 
     def test_switch_during_request(self):
         self.up.waiting, self.up.resume = threading.Event(), threading.Event()

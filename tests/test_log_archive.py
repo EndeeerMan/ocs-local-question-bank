@@ -72,6 +72,17 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(archive.list_messages(offset=1, limit=2), (3, ("日志", "日志")))
         self.assertEqual(archive.list_messages(offset=3), (3, ()))
 
+    def test_repeated_saves_do_not_consume_report_or_message_ids(self):
+        for _ in range(3):
+            self.archive.save([("first", SAMPLE)], [("first", "初次")])
+        self.assertEqual(self.archive.save([("first", FAILURE), ("next", SAMPLE)],
+                                           [("first", "重复"), ("next", "新增")]), (1, 1))
+        self.assertEqual([n for n, _ in self.archive.list_reports()[1]], [2, 1])
+        self.assertEqual(self.archive.get(1), SAMPLE)
+        with closing(sqlite3.connect(self.archive.path)) as db:
+            self.assertEqual(db.execute("SELECT id, message FROM messages ORDER BY id").fetchall(),
+                             [(1, "初次"), (2, "新增")])
+
     def test_summaries_do_not_fetch_binary_or_json(self):
         self.archive.save([("1", SAMPLE)], [])
         real_connect = sqlite3.connect
@@ -177,6 +188,20 @@ class ArchiveTests(unittest.TestCase):
             self.archive.save([("a", SAMPLE)], [])
         self.assertEqual(self.archive.path.read_bytes(), b"")
 
+    def test_mismatched_picture_or_message_columns_block_save_and_clear(self):
+        for table in ("pictures", "messages"):
+            with self.subTest(table=table):
+                archive = Archive(self.root / table)
+                archive.save([("a", SAMPLE)], [("a", "已有记录")])
+                with closing(sqlite3.connect(archive.path)) as db, db:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN extra TEXT")
+                original = archive.path.read_bytes()
+                with self.assertRaises(ValueError):
+                    archive.clear()
+                with self.assertRaises(ValueError):
+                    archive.save([("b", FAILURE)], [])
+                self.assertEqual(archive.path.read_bytes(), original)
+
     def test_parallel_connections(self):
         def save(index):
             archive = self.archive if index % 2 else Archive(self.directory)
@@ -208,6 +233,45 @@ class BundleTests(unittest.TestCase):
         self.home = Path(tmp.name)
         self.archive = Archive(self.home / "保存目录")
         self.out = self.home / "导出目录"
+
+    def test_index_and_report_distinguish_failed_and_reviewable_questions(self):
+        warning = '请核对 <图片1> & "选项 A"'
+        cases = (
+            (REPORT, "请求成功", "请求成功"),
+            (replace(REPORT, skipped=1), "需核对", "请求成功 · 需核对"),
+            (replace(REPORT, warnings=warning), "需核对", "请求成功 · 需核对"),
+            (replace(FAILURE, warnings=warning), "请求失败", "请求失败"),
+        )
+        self.archive.save([(str(i), r) for i, (r, _, _) in enumerate(cases)], [])
+        with ZipFile(export_bundle(self.archive, self.out)) as bundle:
+            index = bundle.read("index.html").decode()
+            self.assertIn('scope="col"', index)
+            self.assertIn("@media print", index)
+            for number, (report, label, detail) in enumerate(cases, 1):
+                path = f"reports/{number:06d}.html"
+                row = index.split(f'href="{path}"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn(f">{label}</span>", row)
+                self.assertIn(escape(report.error or report.ocs_answer), row)
+                page = bundle.read(path).decode()
+                self.assertIn(f">{detail}</span>", page)
+                if report.warnings:
+                    self.assertIn(escape(warning), page)
+                    self.assertNotIn(warning, page)
+
+    def test_compare_answers_and_keep_long_request_and_response_text(self):
+        report = replace(REPORT, question="第一行\n第二行", answer="模型的原文\n第二段", ocs_answer="返回的答案",
+                         request_json='{"text":"' + "A" * 4096 + '<&>"}', response_json='{"answer":"返回的答案"}',
+                         diagnostics="耗时 1.25 秒\n合计 $0.001", retries="第一次 · HTTP 503")
+        self.archive.save([("one", report)], [])
+        with ZipFile(export_bundle(self.archive, self.out)) as bundle:
+            page = bundle.read("reports/000001.html").decode()
+        values = (report.question, report.answer, report.ocs_answer, report.diagnostics, report.retries,
+                  report.request_json, report.response_json, report.digest)
+        positions = [page.index(escape(text)) for text in values]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(page.count("<details open>"), 2)
+        for rule in ("@media print", "@media screen", "overflow-wrap:anywhere", "white-space:pre-wrap"):
+            self.assertIn(rule, page)
 
     def test_archive_round_trip_stays_on_one_snapshot(self):
         bad = '<script>alert("test")</script>&'

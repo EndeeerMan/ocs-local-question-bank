@@ -86,6 +86,44 @@ class LocalHistoryWindowTests(unittest.TestCase):
     def _text(self):
         return self.win.view.text.get("1.0", "end-1c")
 
+    def test_save_and_export_include_completed_requests_before_next_poll(self):
+        self.app.journal.record_question(self.report)
+        self.app.events.put("第一条请求已完成")
+        self.win.save_now()
+        self._finish()
+        self.assertIn("第一条请求已完成", str(self.app.journal.archive.list_messages()))
+        self.folder.return_value = str(self.home)
+        self.app.events.put("第二条请求已完成")
+        self.win.package()
+        self._finish()
+        package, = self.home.glob("*.zip")
+        with ZipFile(package) as bundle:
+            self.assertIn("第二条请求已完成", bundle.read("runtime.log").decode())
+
+    def test_clear_does_not_replay_queued_messages(self):
+        self.win.check.invoke()
+        self.app.events.put("清空前的消息")
+        self.confirm.return_value = True
+        self.win.clear_logs("both")
+        self.app._drain_events()
+        self._finish()
+        self._wait_for(lambda: not self.app.journal.pending)
+        self.assertFalse(self.app.history)
+        self.assertEqual(self.app.journal.archive.list_messages()[0], 0)
+
+    def test_pending_messages_use_original_folder_and_save_mode(self):
+        self.app.events.put("旧的手动消息")
+        self.win.check.invoke()
+        self.app.events.put("旧的自动消息")
+        old = self.app.journal.archive
+        self.folder.return_value = str(self.home / "新目录")
+        self.win.choose_folder()
+        self.app._drain_events()
+        self._wait_for(lambda: not self.app.journal.pending)
+        self.assertEqual(old.list_messages()[0], 1)
+        self.assertIn("旧的自动消息", old.list_messages()[1][0])
+        self.assertEqual(self.app.journal.archive.list_messages()[0], 0)
+
     def test_manual_save_restart_scope_and_search(self):
         self.assertEqual(self.win.scope.get(), "本次运行")
         self.assertFalse(self.win.auto.get())
@@ -123,6 +161,23 @@ class LocalHistoryWindowTests(unittest.TestCase):
         self.assertFalse(self.win.view._slots)
         self._select(self.win.filter, 0)
         self.assertEqual(self.win.current, 2)
+
+    def test_reselecting_same_folder_rechecks_saved_records_after_external_clear(self):
+        journal = self.app.journal
+        journal.record_question(self.report)
+        self.win.save_button.invoke()
+        self._finish()
+        self.assertEqual(journal.unsaved_questions(), 0)
+        journal.archive.clear()  # 模拟另一个实例清空了同一份日志库。
+        self.folder.return_value = str(journal.archive.path.parent)
+        self.win.folder_button.invoke()
+        self._wait_for(lambda: not journal.pending and not self.win.history_busy)
+        self.assertEqual(journal.archive.list_reports()[0], 0)
+        self.assertEqual(journal.unsaved_questions(), 1)
+        self.win.save_button.invoke()
+        self._finish()
+        self.assertEqual(journal.unsaved_questions(), 0)
+        self.assertEqual(journal.archive.list_reports()[0], 1)
 
     def test_auto_save_and_folder_survive_restart(self):
         self.win.check.invoke()
@@ -204,6 +259,25 @@ class LocalHistoryWindowTests(unittest.TestCase):
         self._settle()
         self.assertEqual(self.win.activity.get("1.0", "end-1c").splitlines()[-1], "运行记录 200")
         self.assertEqual(self.win.current, 1)
+
+    def test_review_and_warning_search_match_in_memory_and_archive(self):
+        win, journal = self.win, self.app.journal
+        for record in (self.report, replace(self.report, warnings="选项不清晰"),
+                       replace(self.report, skipped=1), replace(self.report, error="失败", skipped=1)):
+            journal.record_question(record)
+        win.save_now()
+        self._finish()
+        self._select(win.filter, 3)
+        for scope in (0, 1):
+            self._select(win.scope, scope)
+            self.assertEqual(win.rows.get_children(), ("3", "2"))
+            self.assertIn("需核对", win.badge["text"])
+            win.query.set("不清晰")
+            self._settle()
+            self.assertEqual(win.rows.get_children(), ("2",))
+            self.assertIn("选项不清晰", self._text())
+            win.query.set("")
+            self._settle()
 
     def test_debounce_and_late_query_cannot_overwrite_new_results(self):
         archive = self.app.journal.archive

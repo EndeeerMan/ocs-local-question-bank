@@ -381,11 +381,12 @@ class App:
                 viewport.yview_moveto((viewport.canvasy(0) + (top if top < 0 else bottom)) / form.winfo_height())
 
         def wheel(event):
-            if scroll.winfo_manager() and str(event.widget).startswith(str(viewport)):
-                viewport.yview_scroll(-2 if event.delta > 0 else 2, "units")
+            if str(event.widget).startswith(str(viewport)):
+                if scroll.winfo_manager() and event.delta:
+                    viewport.yview_scroll(-2 if event.delta > 0 else 2, "units")
                 return "break"
 
-        # 在组合框的默认滚轮绑定之前处理滚动，避免浏览表单时切换协议或模型。
+        # 无需滚动的窗口也要阻止组合框默认切换选项。展开的列表有独立的滚轮绑定。
         for combo in self._fields(form):
             combo.bind("<MouseWheel>", wheel)
         viewport.bind("<Configure>", resize)
@@ -572,25 +573,21 @@ class App:
     def _error(self, error):
         messagebox.showerror(APP_NAME, str(error), parent=self.root)
 
-    def _save(self, config, *, start=False, stop=False):
-        running = bool(self.proxy.server)
+    def _save(self, config, *, start=False, stop=False, recheck_history=False):
         try:
-            config.validate()
-            if config.providers and not stop and (running or start):
-                self.proxy.apply(config)
-            save(config)
-        except (ValueError, OSError) as e:
-            if self.proxy.server and self.proxy.server.config is config:
-                if running:
-                    self.proxy.apply(self.config)
-                else:
-                    self.proxy.stop()
+            if config.providers and not stop and (self.proxy.server or start):
+                self.proxy.apply(config, persist=save)
+            else:
+                save(config)
+        except (ValueError, OSError, RuntimeError) as e:
             self._error(e)
             return False
         if stop or not config.providers:
             self.proxy.stop()
+        # 已入队的运行记录仍属于旧目录和旧保存模式，不等下一次界面轮询。
+        self._drain_events()
         self.config = config
-        self.journal.configure(config)
+        self.journal.configure(config, recheck=recheck_history)
         self.usage.configure(config.history_folder)
         self._refresh()
         return True
@@ -609,6 +606,7 @@ class App:
         p = self._provider()
         try:
             p.validate()
+            p.validate_model(required=False)
         except ValueError as e:
             return self._error(e)
         if not self._confirm_destination(p):
@@ -628,7 +626,9 @@ class App:
             self._home()
             self.root.update_idletasks()
             self.cards.see(self.cards.rows[index])
-            self.note("已启用 " + p.name + "，可复制题库配置接入 OCS。" if start else "已保存 " + p.name + "。")
+            # 保存备用项时，note 仍按当前启用项脱敏，先去除刚保存的服务商自身的凭据。
+            name = clean_message(replace(self.config, active=index), p.name)
+            self.note("已启用 " + name + "，可复制题库配置接入 OCS。" if start else "已保存 " + name + "。")
 
     def activate(self, index):
         if self.editing or index == self.config.active:
@@ -715,7 +715,11 @@ class App:
                 error = network_tip(e)[1]
             self.events.put(lambda: complete(names, error))
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except (RuntimeError, OSError):
+            self.fetch_btn.configure(text="获取列表", state="normal")
+            self._error("无法启动获取模型列表的任务，请稍后重试。")
 
     def test(self, index=None):
         if self.test_btn.instate(["disabled"]):
@@ -724,8 +728,7 @@ class App:
         timeout, token = self.config.timeout, self.config.token
         try:
             p.validate()
-            if not p.model:
-                raise ValueError("测试前请填写模型名。")
+            p.validate_model()
         except ValueError as e:
             return self._error(e)
         if not self._confirm_destination(p, saved=index is not None):
@@ -748,7 +751,9 @@ class App:
                 result = str(e)
             except Exception as e:
                 result = network_tip(e)[1]
-            self.events.put((p.name + "  ·  " + result,))
+            # 测试对象可能是未保存的草稿或备用服务商，主窗口此时可能已切换。
+            message = clean_message(Settings([p], token=token), p.name + "  ·  " + result)
+            self.events.put((message,))
 
         def run_test():
             try:
@@ -756,7 +761,12 @@ class App:
             finally:
                 self.proxy.activity.leave()
 
-        threading.Thread(target=run_test, daemon=True).start()
+        try:
+            threading.Thread(target=run_test, daemon=True).start()
+        except (RuntimeError, OSError):
+            self.proxy.activity.leave()
+            self.test_btn.configure(state="normal", text="测试连接")
+            self._error("无法启动连接测试，请稍后重试。")
 
     def copy(self, value, message):
         self.root.clipboard_clear()
@@ -767,7 +777,12 @@ class App:
         if not self.ocs_active or not self.config.current.model:
             return self._error("请先填写模型名，保存并启用当前服务商，再复制题库配置。")
         p = self.config.current
-        self.copy(build_template(self.config.port, self.config.token, p.protocol, p.model),
+        try:
+            p.validate_model()
+            template = build_template(self.config.port, self.config.token, p.protocol, p.model)
+        except ValueError as e:
+            return self._error(e)
+        self.copy(template,
                   f"已复制 {PROTOCOLS[p.protocol]} 题库配置，请粘贴到 OCS。" +
                   (" 含本地令牌，请勿分享。" if self.config.token else ""))
 
@@ -831,6 +846,7 @@ class App:
         label(dlg, "OCS 缺图处理").grid(row=3, column=1, sticky="w", padx=(self.px(8), 0),
                                         pady=(self.px(9), self.px(4)))
         missing = ttk.Combobox(dlg, values=tuple(MISSING_IMAGE_POLICIES.values()), state="readonly", width=22)
+        missing.bind("<MouseWheel>", lambda _: "break")
         missing.set(MISSING_IMAGE_POLICIES[self.config.missing_images])
         missing.grid(row=4, column=1, sticky="ew", padx=(self.px(8), 0))
         merge = tk.BooleanVar(dlg, self.config.merge_ocs)
@@ -897,6 +913,7 @@ class App:
                 control.insert("1.0", "\n".join(v.replace("\n", r"\n") for v in value))
             elif field.choices:
                 control = ttk.Combobox(cell, state="readonly", values=("默认", *field.choices), width=26)
+                control.bind("<MouseWheel>", lambda _: "break")
                 control.set(value or "默认")
             else:
                 control = ttk.Entry(cell, width=26)

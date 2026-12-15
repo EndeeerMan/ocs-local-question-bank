@@ -2,10 +2,12 @@
 import http.client
 import json
 import re
+import time
 from urllib.parse import urlsplit
 
 from .proxy import ProxyError, network_tip, status_tip
 from .settings import PATHS, Provider
+from .transport import read_body, response_before
 
 
 MAX_BYTES = 4 * 1024 * 1024
@@ -39,7 +41,7 @@ def _names(data, p):
         name = name.strip()
         if by_name or p.protocol == "genai":
             name = name.removeprefix("models/")
-        if not name or not name.isprintable() or len(name) > 512 or name in (".", ".."):
+        if not name or not name.isprintable() or len(name) > 512 or name in (".", "..", "ocs-local"):
             continue
         if p.key and (name == p.key or len(p.key) >= 8 and p.key in name):
             continue
@@ -57,15 +59,16 @@ def list_models(p: Provider, timeout: int) -> list[str]:
     if parts.query:
         path += "?" + parts.query
     connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    conn = connection(parts.hostname, parts.port, timeout=min(timeout, 15))
+    timeout = min(timeout, 15)
+    deadline = time.monotonic() + timeout
+    conn = connection(parts.hostname, parts.port, timeout=timeout)
     try:
-        conn.request("GET", path, headers=headers)
-        with conn.getresponse() as response:
+        with response_before(conn, "GET", path, headers, deadline) as (response, sock):
             if 300 <= response.status < 400:
                 raise ProxyError(response.status, "模型列表发生重定向，请检查接口地址或手动填写模型名。")
             if not 200 <= response.status < 300:
                 raise ProxyError(response.status, status_tip(response.status) + "，也可手动填写模型名。")
-            raw = response.read(MAX_BYTES + 1)
+            raw = read_body(response, sock, deadline, MAX_BYTES)
             if len(raw) > MAX_BYTES:
                 raise ProxyError(502, "模型列表过大，请手动填写模型名。")
             data = json.loads(raw)
@@ -73,6 +76,4 @@ def list_models(p: Provider, timeout: int) -> list[str]:
         raise ProxyError(*network_tip(exc)) from None
     except (ValueError, RecursionError):
         raise ValueError("无法读取模型列表，请检查服务商地址或手动填写模型名。") from None
-    finally:
-        conn.close()
     return _names(data, p)

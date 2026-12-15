@@ -8,7 +8,7 @@ import ssl
 import threading
 import time
 from concurrent.futures import Future, InvalidStateError
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -70,6 +70,71 @@ def connect_before(conn, deadline):
         raise TimeoutError
     if error is not None:
         raise error
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+def _expire(sock, expired):
+    # 套接字超时只限制相邻两次读写，无法终止持续滴流的响应头或正文。
+    expired.set()
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+@contextmanager
+def response_before(conn, method, path, headers, deadline, body=None):
+    """非流式请求共用建连、收发时限。流式请求只使用原有的读写超时。"""
+    timer = None
+    expired = Event() if deadline is not None else None
+
+    def overdue():
+        return deadline is not None and (expired.is_set() or time.monotonic() >= deadline)
+
+    try:
+        if deadline is not None:
+            connect_before(conn, deadline)
+            conn.sock.settimeout(remaining(deadline))
+            timer = threading.Timer(remaining(deadline), _expire, args=(conn.sock, expired))
+            timer.daemon = True
+            timer.start()
+        conn.request(method, path, body=body, headers=headers)
+        # 收到 Connection: close 后连接会由响应对象单独持有。
+        sock = conn.sock
+        if deadline is not None:
+            sock.settimeout(remaining(deadline))
+        with conn.getresponse() as resp:
+            if overdue():
+                raise TimeoutError
+            yield resp, sock
+    except (OSError, http.client.HTTPException):
+        # 定时关闭可能表现为连接重置、远端断开或传输不完整。
+        if overdue():
+            raise TimeoutError from None
+        raise
+    finally:
+        if timer:
+            timer.cancel()
+        conn.close()
+
+
+def read_body(resp, sock, deadline, limit):
+    """最多读取上限加一字节，由调用方给出相应的超限提示。"""
+    raw = bytearray()
+    while not resp.isclosed() and resp.length != 0 and len(raw) <= limit:
+        sock.settimeout(remaining(deadline))
+        chunk = resp.read1(min(65536, limit + 1 - len(raw)))
+        if not chunk:
+            break
+        raw.extend(chunk)
+    remaining(deadline)
+    if len(raw) <= limit and resp.length:
+        raise http.client.IncompleteRead(raw, resp.length)
+    return raw
 
 
 RETRY_STATUS = {408, 429, 500, 502, 503, 504, 529}

@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from ocs_proxy.proxy import Handler, Proxy
+from ocs_proxy.proxy import Handler, Proxy, ProxyError, check_provider
 from ocs_proxy.report import render_html
 from test_native_ocs import reply
 from test_report_http import picture_question
@@ -32,8 +32,74 @@ class RuntimeTests(unittest.TestCase):
     def configure(self, **settings):
         self.proxy.apply(replace(self.proxy.server.config, **settings))
 
+    def test_wrapped_choice_keeps_original_answer_in_report(self):
+        for kind, raw, expected in (
+            ("single", "答案：B", "B"), ("single", "**Ｂ**", "B"), ("单选题", "（ｂ）", "B"),
+            ("multiple", '["A","C"]', "AC"), ("multiple", "ＡＣ", "AC"),
+            ("multiple", "c；a", "AC"), ("multiple", "参考答案为 **A、C**。", "AC"),
+            ("single", "春季", "春季"), ("single", "B 代表夏季。", "B 代表夏季。"),
+            ("judgement", "答案：B", "答案：B"),
+        ):
+            with self.subTest(kind=kind, raw=raw):
+                self.question["ocs_context"].update(type=kind, options="春季\n夏季\n秋季\n冬季")
+                self.http.up.reply = 200, reply("chat", raw), "application/json"
+                status, result = self.ask()
+                self.assertEqual(status, 200, result)
+                report = self.reports.get(timeout=2)
+                self.assertEqual(report.answer, raw)
+                self.assertEqual(report.ocs_answer, expected)
+                self.assertEqual(result["choices"][0]["message"]["content"], expected)
+
+    def test_preserve_literal_choice_text_and_ambiguous_labels(self):
+        for options, raw in (("A. 甲\nC. 乙", "答案：C"), ("X\nY\nZ", '["X","Y"]'),
+                             ("B\nA\nC", '["A","C"]'), ("（Ｂ）\nC\nD", "（Ｂ）"),
+                             ("甲\n乙\n丙\n丁", "bad"), ("甲\n乙\n丙\n丁", "AAB")):
+            with self.subTest(options=options, raw=raw):
+                self.question["ocs_context"].update(type="multiple", options=options)
+                self.http.up.reply = 200, reply("chat", raw), "application/json"
+                self.assertEqual(self.ask()[0], 200)
+                self.assertEqual(self.reports.get(timeout=2).ocs_answer, raw)
+
+    def test_check_provider_does_not_report_partial_text_as_success(self):
+        for protocol in ("chat", "responses", "anthropic", "genai"):
+            with self.subTest(protocol=protocol):
+                provider = self.http.use(protocol)
+                self.http.up.reply = 200, reply(protocol, "private-fragment", truncated=True), "application/json"
+                with self.assertRaises(ValueError) as error:
+                    check_provider(provider, 5, on_usage=self.usage.put)
+                self.assertNotIn("private-fragment", str(error.exception))
+                row = self.usage.get(timeout=2)
+                self.assertEqual((row.status, row.source), (200, "测试"))
+        self.assertEqual(len(self.http.up.received), 4)
+
+    def test_incomplete_response_is_not_completed_during_protocol_switch(self):
+        self.http.use("responses")
+        partial = reply("responses", "片段", truncated=True)
+        self.http.up.reply = 200, partial, "application/json"
+        status, body = self.http.call()
+        self.assertEqual(status, 502)
+        self.assertNotIn("片段", str(body))
+        self.assertEqual(self.http.call(test_proxy.RESP, {"input": "问题"}), (200, partial))
+        self.assertEqual(self.ask()[0], 502)
+        report = self.reports.get(timeout=2)
+        self.assertEqual((report.answer, report.ocs_answer, report.upstream_status), ("片段", "", 200))
+        self.assertEqual(len(self.http.up.received), 3)
+
     def ask(self):
         return self.http.call(body=self.question)
+
+    def test_strict_image_policy_accepts_legacy_pictures_separated_by_blank_text(self):
+        self.configure(missing_images="any")
+        self.question["ocs_context"]["options"] = "甲\n[图片2]"
+        parts = self.question["messages"][0]["content"]
+        parts[1:] = [parts[-1], {"type": "text", "text": "\n "}, parts[-1]]
+        self.assertEqual(self.ask()[0], 200)
+        report = self.reports.get(timeout=2)
+        self.assertEqual([image.label for image in report.images], ["题干 [图片1]", "选项 B [图片2]"])
+        self.assertEqual(report.skipped, 0)
+        parts.pop()
+        self.assertEqual(self.ask()[0], 422)
+        self.assertEqual(len(self.http.up.received), 1)
 
     def test_missing_image_policies_and_unavailable_option(self):
         self.question["ocs_context"]["options"] = "甲\n[图片2]"
@@ -131,6 +197,63 @@ class RuntimeTests(unittest.TestCase):
                 release.set()
         self.assertEqual(self.usage.get(timeout=2).status, 504)
         self.assertIn("未收到响应", self.reports.get(timeout=2).diagnostics)
+
+    def test_slow_body_is_bounded_for_connection_checks_and_non_streaming_api(self):
+        def trickle(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            raw = b'{"choices":[{"message":{"content":"OK"}}]}'
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(raw) + 12))
+            handler.end_headers()
+            try:
+                for _ in range(12):
+                    handler.wfile.write(b" ")
+                    time.sleep(0.05)
+                handler.wfile.write(raw)
+            except OSError:
+                pass
+
+        server = self.proxy.server
+        server.config = replace(server.config, timeout=0.25)
+        with patch.object(test_proxy.FakeProvider, "do_POST", trickle):
+            with self.subTest(source="测试"), self.assertRaises(TimeoutError):
+                check_provider(server.config.current, 0.25, on_usage=self.usage.put)
+            with self.subTest(source="API"):
+                self.assertEqual(self.http.call()[0], 504)
+        # 已收到了 200 响应头，统计保留上游状态。普通 API 和连接测试都只调用一次。
+        rows = [self.usage.get(timeout=2) for _ in range(2)]
+        self.assertEqual([(row.source, row.status) for row in rows], [("测试", 200), ("API", 200)])
+        self.assertTrue(self.usage.empty())
+
+    def test_stream_can_run_longer_than_idle_timeout(self):
+        event = b'data: {"usage":{"total_tokens":9}}\r\r'
+
+        def stream(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            for _ in range(8):
+                handler.wfile.write(event)
+                time.sleep(0.05)
+
+        server = self.proxy.server
+        server.config = replace(server.config, timeout=0.25)
+        with patch.object(test_proxy.FakeProvider, "do_POST", stream):
+            response = self.http.call(body={**test_proxy.QUESTION, "stream": True})
+        self.assertEqual(response, (200, event * 8))
+        self.assertEqual(self.usage.get(timeout=2).total_tokens, 9)
+
+    def test_small_error_usage_for_api_and_connection_check(self):
+        self.http.up.reply = 429, {"usage": {"cost_usd": 0.002}, "error": "hidden"}, "application/json"
+        with self.assertRaises(ProxyError):
+            check_provider(self.proxy.server.config.current, 5, on_usage=self.usage.put)
+        status, result = self.http.call()
+        self.assertEqual(status, 429)
+        self.assertNotIn("hidden", str(result))
+        rows = [self.usage.get(timeout=2) for _ in range(2)]
+        self.assertEqual([(row.status, row.cost_usd) for row in rows], [(429, 0.002)] * 2)
+        self.assertTrue(self.usage.empty())
 
     def hold(self):
         self.http.use(url=self.http.base + "/hold")

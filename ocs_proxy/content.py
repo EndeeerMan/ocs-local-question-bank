@@ -134,14 +134,19 @@ def text_part(text, protocol):
     return {"type": "input_text" if protocol == "responses" else "text", "text": text}
 
 
+def _is_text_part(part, protocol):
+    if protocol == "genai":
+        return "text" in part
+    return part.get("type") == ("input_text" if protocol == "responses" else "text")
+
+
 def user_content(data: dict, source: str, target: str) -> list[dict]:
     """返回目标协议的图文块数组。仅处理已由 prepare_images 下载过的 OCS 请求。"""
     if not isinstance(data, dict) or source not in CONTENT_FIELDS or target not in CONTENT_FIELDS:
         raise ValueError("OCS 请求或协议格式错误。")
     content = _last_user(data, source)
-    text_type = "input_text" if source == "responses" else "text"
     if isinstance(content, str):
-        content = [{"type": text_type, "text": content}]
+        content = [text_part(content, source)]
     if not isinstance(content, list):
         raise ValueError(_INVALID)
     result, candidates = [], []
@@ -149,8 +154,7 @@ def user_content(data: dict, source: str, target: str) -> list[dict]:
     for part in content:
         if not isinstance(part, dict):
             raise ValueError(_INVALID)
-        is_text = "text" in part if source == "genai" else part.get("type") == text_type
-        if not is_text:
+        if not _is_text_part(part, source):
             mime, encoded, detail = _image_fields(part, source)
             try:
                 raw = base64.b64decode(encoded, validate=True)

@@ -4,7 +4,8 @@ import json
 import unittest
 
 from ocs_proxy.content import text_part
-from ocs_proxy.questions import format_reply, make_request
+from ocs_proxy import question_layout
+from ocs_proxy.questions import format_reply, make_request, validate_answer
 from ocs_proxy.settings import Provider
 from test_report_http import ROUTES  # 四种协议的合成图像块
 
@@ -34,6 +35,14 @@ def decode(text, as_array, count):
 
 
 class LayoutTests(unittest.TestCase):
+    def test_broken_option_sequence_keeps_the_printed_letters_and_image(self):
+        for options in ("A. 甲\nC. [图片1]", "（Ｂ）[图片1]\n（Ａ）甲", "A、甲\nA、[图片1]"):
+            for marker in (1, -1):
+                with self.subTest(options=options, marker=marker):
+                    parts, *_ = request("single", "选择", options, [marker])
+                    self.assertTrue(parts[0]["text"].endswith("选项\n" + options))
+                    self.assertEqual(parts[1]["text"], "选项 [图片1]" + ("（未能加载）" if marker < 0 else ""))
+
     def test_shared_and_reordered_images(self):
         parts, as_array, count = request("single", "参考 [图片2]", "Ａ、[图片1] [图片2]\n（B）[图片1]\nC. 无", [1, 2])
         self.assertIn("A. [图片1] [图片2]\nB. [图片1]\nC. 无", parts[0]["text"])
@@ -53,11 +62,60 @@ class LayoutTests(unittest.TestCase):
         body, *_ = make_request(Provider(), "chat", old)
         self.assertIn("A. 甲\nB. 乙", body["messages"][-1]["content"][0]["text"])
 
+    def test_legacy_crlf_and_partial_context_use_the_same_option_boundaries(self):
+        for context in ({}, {"type": "single", "title": "选择"}, {"type": "single", "options": "甲\n乙"}):
+            with self.subTest(context=context):
+                data = {"input": "single\r\n选择\r\n甲\r\n乙", "ocs_context": context}
+                body, *_ = make_request(Provider(), "responses", data)
+                sent = body["messages"][-1]["content"][0]["text"]
+                self.assertEqual(sent, "【单选题】\n题干  选择\n\n选项\nA. 甲\nB. 乙")
+                with self.assertRaisesRegex(ValueError, "范围"):
+                    validate_answer(data, "responses", "C")
+
+    def test_unrelated_legacy_text_does_not_add_options(self):
+        data = {"input": "single\n旧题\n甲\n乙", "ocs_context": {"type": "single", "title": "新题"}}
+        body, *_ = make_request(Provider(), "responses", data)
+        self.assertEqual(body["messages"][-1]["content"][0]["text"], "【单选题】\n题干  新题")
+        validate_answer(data, "responses", "C")
+
+    def test_multiple_choice_keeps_exact_option_text(self):
+        data = {"ocs_context": {"type": "multiple", "options": "A. X\nB. Y\nC. Z"}}
+        for raw in ('["X", "Y"]', '["ｘ", "Ｚ"]', 'X # Y', 'X；Z'):
+            with self.subTest(raw=raw):
+                validate_answer(data, "chat", raw)
+        for raw in ('["X", "W"]', "A # D"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "范围"):
+                validate_answer(data, "chat", raw)
+
     def test_labels_with_spaces_and_english_articles(self):
         parts, *_ = request("single", "哪张？", "A [图片1]\nB 其他", [1])
         self.assertIn("A. [图片1]\nB. 其他", parts[0]["text"])
         parts, *_ = request("single", "选择正确的短语", "A good day\nA rainy day")
         self.assertIn("A. A good day\nB. A rainy day", parts[0]["text"])
+
+    def test_expressions_starting_with_letters_are_not_labels(self):
+        for options in ("A > B\nB > A\n二者相等\n无法判断", "A ∩ B\nB ∪ A", "A 项成立\nB 项成立\n都成立\n都不成立"):
+            with self.subTest(options=options):
+                parts, *_ = request("single", "判断", options)
+                for letter, line in zip("ABCD", options.splitlines()):
+                    self.assertIn(f"{letter}. {line}", parts[0]["text"])
+        data = {"input": "single\n判断\nA > B\nB > A\n二者相等\n无法判断"}
+        validate_answer(data, "responses", "C")
+        validate_answer(data, "responses", "D")
+
+    def test_spaced_labels_with_image_continuations_keep_ownership(self):
+        parts, *_ = request("single", "请选择", "A 甲\n[图片1]\nB 乙\n[图片2]", [1, 2])
+        self.assertNotIn("C.", parts[0]["text"])
+        self.assertEqual([p["text"] for p in parts[1:] if "text" in p], ["选项 A [图片1]", "选项 B [图片2]"])
+
+    def test_legacy_type_aliases_use_matching_option_boundaries(self):
+        for legacy, alias in (("single", "单选题"), ("multiple", " Multiple ")):
+            with self.subTest(alias=alias):
+                data = {"input": f"{legacy}\n选择\n甲\n乙", "ocs_context": {"type": alias}}
+                body, *_ = make_request(Provider(), "responses", data)
+                self.assertIn("A. 甲\nB. 乙", body["messages"][-1]["content"][0]["text"])
+                with self.assertRaisesRegex(ValueError, "范围"):
+                    validate_answer(data, "responses", "C")
 
     def test_blank_numbering_preserves_repeats_and_pictures(self):
         parts, arr, count = request("completion", "___、（　）和＿＿，参考 [图片1]", markers=[1])
@@ -71,6 +129,16 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual((arr, count), (True, 3))
         self.assertIn("答题框共 3 个", parts[0]["text"])
         self.assertNotIn("第1空", parts[0]["text"])
+
+    def test_explicit_blank_count_matches_supported_fill_types_only(self):
+        check = question_layout.has_explicit_blank_count
+        for kind in ("completion", " FILL_IN_BLANK ", "fill_blank", "填空", "填空题"):
+            self.assertTrue(check({"type": kind, "blank_count": 2}, 2))
+        for kind in ("unknown", "short_answer", "multiple", None):
+            self.assertFalse(check({"type": kind, "blank_count": 2}, 2))
+        for hint in (True, 0, 1.0, "1", None, 101):
+            self.assertFalse(check({"type": "completion", "blank_count": hint}, hint))
+        self.assertFalse(check({"type": "completion", "blank_count": 2}, 1))
 
     def test_short_answer_paragraphs_survive_as_one_value(self):
         text = "1. 先比较 A 和 B；再分析。\n2. 结论包含 C# 和 x|y。"

@@ -122,7 +122,7 @@ def _google_cell(cell, today):
         note = " ".join(part[len(match[1]):].split()).strip("\\ ,.")
         media = re.match(r"\(([^)]+)\)", note)
         if media:
-            if "text" not in media[1]:
+            if not re.search(r"\btext\b", media[1]):
                 continue
             note = note[media.end():].strip()
         when = re.fullmatch(r"(through|starting) ([a-z]+) (\d{1,2}), (\d{4})", note)
@@ -173,7 +173,7 @@ def google_rates(text: str) -> dict[str, dict]:
             if len(cells) != 3:
                 continue
             label = re.match(r"(Input|Output|Context caching) price\b", cells[0])
-            if not label or (re.search(r"\b(audio|video)\b", cells[0], re.I)
+            if not label or (re.search(r"\b(audio|videos?|images?)\b", cells[0], re.I)
                              and not re.search(r"\btext\b", cells[0], re.I)):
                 continue
             key = "cached" if label[1] == "Context caching" else label[1].lower()

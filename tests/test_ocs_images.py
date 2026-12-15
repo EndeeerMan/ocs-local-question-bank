@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 from ocs_proxy import question_images as ocs_images
 from ocs_proxy.content import text_part, user_content
 from ocs_proxy.question_images import prepare_ocs_images
+from ocs_proxy.questions import make_request
+from ocs_proxy.settings import Provider
 
 
 URL = "https://cdn.example/private.png?token=secret"
@@ -32,6 +34,102 @@ def prepare(body, fetch, seconds=10, source="chat"):
 
 
 class OCSImages(unittest.TestCase):
+    def test_blank_text_does_not_count_as_an_attachment_or_hide_a_missing_image(self):
+        for protocol, field, key, remote in (
+            ("chat", "messages", "content", image()),
+            ("anthropic", "messages", "content", {"type": "image", "source": {"type": "url", "url": URL}}),
+            ("responses", "input", "content", {"type": "input_image", "image_url": URL}),
+            ("genai", "contents", "parts", {"fileData": {"fileUri": URL}}),
+        ):
+            with self.subTest(protocol=protocol):
+                title = "依次比较 [图片1] 和 [图片2]"
+                parts = [text_part("  ", protocol), text_part(title, protocol), deepcopy(remote),
+                         text_part("\n　", protocol), deepcopy(remote), text_part("", protocol)]
+                data = {field: [{"role": "user", key: parts}],
+                        "ocs_context": {"type": "single", "title": title, "options": "甲\n乙"}}
+                failed = deepcopy(data)
+                result = prepare(data, Mock(return_value=("image/png", PNG)), source=protocol)
+                self.assertEqual((result.available, result.skipped, result.issues), (2, 0, ()))
+                sent, *_ = make_request(Provider(), protocol, data)
+                self.assertEqual([p.get("text") for p in sent["messages"][-1]["content"][1:]],
+                                 ["题干 [图片1]", None, "题干 [图片2]", None])
+                with patch("ocs_proxy.question_images.MAX_IMAGES", 1):
+                    result = prepare(failed, Mock(return_value=("image/png", PNG)), source=protocol)
+                self.assertEqual((result.available, result.skipped), (1, 1))
+                self.assertIn("题干 [图片2]", result.issues[0])
+
+    def test_legacy_attachment_matching_keeps_explanations_and_rejects_invalid_blocks(self):
+        data = question([image(URI), text_part("注释", "chat"), image(URI)])
+        result = prepare(data, Mock())
+        self.assertGreater(result.skipped, 0)
+        self.assertIn("注释", str(user_content(data, "chat", "chat")))
+        for position in (0, 1):
+            bad = question([image(URI), image(URI)])
+            parts = bad["messages"][-1]["content"]
+            parts.pop(0)
+            parts.insert(position, {"type": "other", "text": " "})
+            with self.subTest(position=position), self.assertRaises(ValueError):
+                prepare(bad, Mock())
+                user_content(bad, "chat", "chat")
+
+    def test_failed_label_cannot_claim_next_unlabelled_image(self):
+        data = question([text_part("[图片1]", "chat"), image(), image(URI)], title="看 [图片1]")
+        result = prepare(data, Mock(side_effect=TimeoutError))
+        self.assertEqual((result.skipped, result.available), (1, 1))
+        body, *_ = make_request(Provider(), "chat", data)
+        parts = body["messages"][-1]["content"]
+        self.assertEqual(parts[1]["text"], "题干 [图片1]（未能加载）")
+        self.assertNotIn("[图片1]", parts[-2]["text"])
+        self.assertEqual(parts[-1], image(URI))
+
+    def test_legacy_mismatched_count_cannot_become_a_match_after_failure(self):
+        for with_title in (True, False):
+            with self.subTest(with_title=with_title):
+                data = question([image(), image(URI)], title="看 [图片1]")
+                if not with_title:
+                    data["messages"][-1]["content"].pop(0)
+                result = prepare(data, Mock(side_effect=TimeoutError))
+                self.assertEqual(result.available, 1)
+                self.assertIn("题干 [图片1] · 题面有图片标记但未收到附件", result.issues)
+                body, *_ = make_request(Provider(), "chat", data)
+                parts = body["messages"][-1]["content"]
+                self.assertIn("看 [图片1]", parts[0]["text"])
+                self.assertNotIn("[图片1]", parts[-2]["text"])
+                self.assertEqual(parts[-1], image(URI))
+
+    def test_empty_legacy_question_text_does_not_swallow_first_marker(self):
+        data = question([image(), image(URI)])
+        data["messages"][-1]["content"][0]["text"] = "  "
+        result = prepare(data, Mock(side_effect=TimeoutError))
+        self.assertEqual((result.skipped, result.available), (1, 1))
+        body, *_ = make_request(Provider(), "chat", data)
+        parts = body["messages"][-1]["content"]
+        self.assertEqual(parts[1]["text"], "题干 [图片1]（未能加载）")
+        self.assertEqual(parts[2]["text"], "题干 [图片2]")
+        self.assertEqual(parts[3], image(URI))
+
+    def test_explicit_labels_without_merged_header_keep_their_original_order(self):
+        data = question([text_part("[图片2]", "chat"), image(URI), text_part("[图片1]", "chat"), image()],
+                        title="看 [图片1]", options="甲\n[图片2]")
+        data["messages"][-1]["content"].pop(0)
+        result = prepare(data, Mock(side_effect=TimeoutError))
+        self.assertEqual((result.skipped, result.available), (1, 1))
+        body, *_ = make_request(Provider(), "chat", data)
+        parts = body["messages"][-1]["content"]
+        self.assertEqual(parts[1].get("text"), "选项 B [图片2]")
+        self.assertEqual(parts[2], image(URI))
+        self.assertEqual(parts[3]["text"], "题干 [图片1]（未能加载）")
+
+    def test_single_marker_title_still_allows_complete_legacy_numbering(self):
+        data = question([image(URI), image(URI)], title="[图片1]", options="[图片2]\n乙")
+        data["messages"][-1]["content"][0]["text"] = "[图片1]"
+        result = prepare(data, Mock())
+        self.assertEqual((result.skipped, result.available), (0, 2))
+        body, *_ = make_request(Provider(), "chat", data)
+        parts = body["messages"][-1]["content"]
+        self.assertEqual([p["text"] for p in parts[1:] if "text" in p],
+                         ["题干 [图片1]", "选项 A [图片2]"])
+
     def test_image_only_legacy_request_uses_explicit_context_when_numbering_is_complete(self):
         data = question([image(URI), image(URI)], title="看 [图片1]", options="甲\n[图片2]")
         parts = data["messages"][-1]["content"]

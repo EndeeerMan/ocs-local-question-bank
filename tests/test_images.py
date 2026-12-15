@@ -95,6 +95,21 @@ def addresses(ip):
 @patch("ocs_proxy.images.socket.socket")
 @patch("ocs_proxy.images.socket.getaddrinfo")
 class Download(unittest.TestCase):
+    def test_connection_timeout_stays_distinct_from_address_rejection(self, resolve, create):
+        resolve.return_value = addresses("8.8.8.8") + addresses("127.0.0.1")
+        create.return_value.connect.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            images.download_image("http://cdn.example/test", "")
+        create.assert_called_once()
+        create.return_value.close.assert_called_once()
+
+    def test_next_public_address_can_succeed_after_timeout(self, resolve, create):
+        resolve.return_value = addresses("8.8.8.8") + addresses("8.8.4.4")
+        create.return_value.connect.side_effect = [TimeoutError, None]
+        create.return_value.makefile.return_value = BytesIO(b"HTTP/1.0 200 OK\r\n\r\n" + PNG)
+        self.assertEqual(("image/png", PNG), images.download_image("http://cdn.example/test", ""))
+        self.assertEqual(create.call_count, 2)
+
     def test_https_uses_original_hostname(self, resolve, create):
         resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
         with patch("ssl.SSLContext.wrap_socket") as wrap:

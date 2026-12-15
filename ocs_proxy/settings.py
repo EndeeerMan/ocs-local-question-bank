@@ -8,7 +8,7 @@ import tempfile
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from . import HTTP_PRODUCT, PROTOCOLS
 from .model_params import apply_model_params, validate_params
@@ -112,6 +112,17 @@ class Provider:
             apply_model_params(self, sample)
         self.endpoint(self.model or "model")
 
+    def validate_model(self, *, required=True):
+        # 在使用模型时检查，旧版保存的完整地址仍可打开并修正。
+        if not self.model.strip():
+            if required:
+                raise ValueError("请先填写模型名。")
+            return
+        if self.model == "ocs-local":
+            raise ValueError("ocs-local 是本地题库占位符，请填写服务商的实际模型名。")
+        if self.protocol == "genai":
+            genai_path(self.model)
+
     def endpoint(self, model, stream=False):
         """生成实际请求地址，预览时不注入认证参数。"""
         base = check_url(self.url)
@@ -127,14 +138,21 @@ class Provider:
             if not re.search(r"/v\d+(?:beta\d*|alpha\d*)?$", path):
                 path += "/v1beta" if gemini else "/v1"
             path += "/" + (genai_path(model, stream) if gemini else PATHS[self.protocol])
-        if gemini:
-            path = re.sub(r":(?:streamGenerateContent|generateContent)$",
-                          ":streamGenerateContent" if stream else ":generateContent", path)
-        path = path.replace("{model}", quote(model.removeprefix("models/"), safe=""))
         query = base.query
-        if gemini and stream:
-            pairs = [(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k != "alt"]
-            query = urlencode(pairs + [("alt", "sse")])
+        if gemini:
+            path = re.sub(r":(?:streamGenerateContent|generateContent)(?=/?$)",
+                          ":streamGenerateContent" if stream else ":generateContent", path)
+            # 只改动流式开关，保留网关其他参数的原始编码、顺序和重复键。
+            parts = []
+            for item in query.split("&") if query else ():
+                key, _, value = item.partition("=")
+                if unquote_plus(key) == "alt" and (stream or unquote_plus(value) == "sse"):
+                    continue
+                parts.append(item)
+            if stream:
+                parts.append("alt=sse")
+            query = "&".join(parts)
+        path = path.replace("{model}", quote(model.removeprefix("models/"), safe=""))
         return urlunsplit(base._replace(path=path, query=query))
 
     def request_info(self, model, stream=False):

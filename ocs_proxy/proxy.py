@@ -15,15 +15,16 @@ from itertools import count
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import HTTP_PRODUCT
-from .bridge import convert_request, convert_response, reply_text
+from .bridge import complete_text, convert_request, convert_response, reply_text
 from .images import prepare_images
 from .model_params import apply_model_params
 from .question_images import prepare_ocs_images
-from .questions import format_reply, make_request, validate_answer
-from .report import QuestionTrace
+from .question_layout import has_explicit_blank_count
+from .questions import format_reply, make_request
+from .report import QuestionTrace, clean_message
 from .settings import PATHS, Provider, Settings, genai_path
-from .transport import (Activity, InProgress, QuestionMetrics, RETRY_STATUS, connect_before, retry_delay,
-                        transient)
+from .transport import (Activity, InProgress, QuestionMetrics, RETRY_STATUS, read_body, remaining,
+                        response_before, retry_delay, transient)
 from .usage import UsageCapture
 
 
@@ -58,19 +59,14 @@ def encode(data):
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
-def _expire(sock):
-    # 套接字超时限制相邻两次读写，无法终止持续滴流的响应。
-    with contextlib.suppress(OSError):
-        sock.shutdown(socket.SHUT_RDWR)
-
-
 def _error_usage(resp, usage, sock, deadline):
     # 只从有明确长度的小型 JSON 错误中提取计费。不记录正文，避免慢响应耗尽重试时间。
     if (usage is None or resp.length is None or not 0 < resp.length <= 65536
             or "json" not in resp.getheader("Content-Type", "").lower()):
         return
     with contextlib.suppress(ProxyError, OSError, http.client.HTTPException):
-        read_json(resp, usage, sock=sock, deadline=min(time.monotonic() + 0.2, deadline))
+        end = time.monotonic() + 0.2
+        read_json(resp, usage, sock=sock, deadline=min(end, deadline) if deadline is not None else end)
 
 
 @contextlib.contextmanager
@@ -82,29 +78,15 @@ def upstream(provider, model, payload, stream, timeout, *, trace=None, deadline=
     conn = cls(parts.hostname, parts.port, timeout=timeout)
     path = parts.path + (("?" + parts.query) if parts.query else "")
     usage = None
-    timer = None
+    body = payload if isinstance(payload, bytes) else encode(payload)
+    if trace is not None and not trace.digest:
+        trace.digest = hashlib.sha256(body).hexdigest()
     try:
-        body = payload if isinstance(payload, bytes) else encode(payload)
-        if trace is not None and not trace.digest:
-            trace.digest = hashlib.sha256(body).hexdigest()
         # 只在实际尝试连接时计一次。OCS 重试各自创建记录，不依赖题目报告。
         if on_usage is not None:
             with contextlib.suppress(Exception):
                 usage = UsageCapture(provider.protocol)
-        if deadline is not None:
-            # 单独限制建连和 TLS 握手时间，为后续重连留出余量。
-            conn.timeout = min(timeout, 10)
-            connect_before(conn, deadline)
-            conn.sock.settimeout(_remaining(deadline))
-            timer = threading.Timer(_remaining(deadline), _expire, args=(conn.sock,))
-            timer.daemon = True
-            timer.start()
-        conn.request("POST", path, body=body, headers=headers)
-        if deadline is not None:
-            conn.sock.settimeout(_remaining(deadline))
-        # HTTP/1.0 收到响应头后连接可能已交由响应对象单独持有。
-        sock = conn.sock
-        with conn.getresponse() as resp:
+        with response_before(conn, "POST", path, headers, deadline, body) as (resp, sock):
             if usage is not None:
                 usage.status = resp.status
             if trace is not None:
@@ -113,7 +95,7 @@ def upstream(provider, model, payload, stream, timeout, *, trace=None, deadline=
                 raise ProxyError(502, "上游返回重定向，请填最终接口地址。")
             if resp.getheader("Content-Encoding", "identity").lower() != "identity":
                 raise ProxyError(502, "上游未按请求返回未压缩的内容。")
-            if deadline is not None and resp.status >= 400:
+            if resp.status >= 400:
                 _error_usage(resp, usage, sock, deadline)
             yield resp, usage, sock
     except TimeoutError:
@@ -121,9 +103,6 @@ def upstream(provider, model, payload, stream, timeout, *, trace=None, deadline=
             usage.status = 504
         raise
     finally:
-        if timer:
-            timer.cancel()
-        conn.close()
         if usage is not None:
             if deadline is not None and usage.status is None and time.monotonic() >= deadline:
                 usage.status = 504
@@ -132,29 +111,10 @@ def upstream(provider, model, payload, stream, timeout, *, trace=None, deadline=
                 on_usage(usage.finish(config or Settings([provider]), model, source))
 
 
-def _remaining(deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError()
-    return remaining
-
-
-def read_json(resp, usage=None, *, sock=None, deadline=None):
-    if deadline is None:
-        raw = resp.read(MAX_RESPONSE + 1)
-    else:
-        raw = bytearray()
-        while not resp.isclosed() and resp.length != 0 and len(raw) <= MAX_RESPONSE:
-            sock.settimeout(_remaining(deadline))
-            chunk = resp.read1(min(65536, MAX_RESPONSE + 1 - len(raw)))
-            if not chunk:
-                break
-            raw.extend(chunk)
-        _remaining(deadline)
+def read_json(resp, usage, *, sock, deadline):
+    raw = read_body(resp, sock, deadline, MAX_RESPONSE)
     if len(raw) > MAX_RESPONSE:
         raise ProxyError(502, "上游响应过大。")
-    if resp.length:
-        raise http.client.IncompleteRead(raw, resp.length)
     try:
         data = json.loads(raw)
         if not isinstance(data, dict):
@@ -170,8 +130,7 @@ def read_json(resp, usage=None, *, sock=None, deadline=None):
 def check_provider(p: Provider, timeout, *, on_usage=None, token=""):
     """由用户主动发起一次非流式小请求，验证实际接口及响应结构。"""
     p.validate()
-    if not p.model:
-        raise ValueError("测试前请先填写模型名。")
+    p.validate_model()
     data = {"messages": [{"role": "user", "content": "Reply only with OK."}]}
     if p.protocol == "chat":
         data["model"] = p.model
@@ -183,12 +142,13 @@ def check_provider(p: Provider, timeout, *, on_usage=None, token=""):
         if type(limit) is int:
             data["max_tokens"] = limit
     apply_model_params(p, data)
+    deadline = time.monotonic() + timeout
     with upstream(p, p.model, data, False, timeout, on_usage=on_usage, source="测试",
-                  config=Settings([p], token=token)) as (resp, usage, _):
+                  config=Settings([p], token=token), deadline=deadline) as (resp, usage, sock):
         if not 200 <= resp.status < 300:
             raise ProxyError(resp.status, status_tip(resp.status))
-        reply = read_json(resp, usage)
-        convert_response(reply, "responses" if p.protocol == "chat" else "chat", p.protocol, p.model)
+        reply = read_json(resp, usage, sock=sock, deadline=deadline)
+        complete_text(reply, p.protocol)
 
 
 def status_tip(status):
@@ -287,14 +247,14 @@ class Handler(BaseHTTPRequestHandler):
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
             return
-        remaining = min(int(lengths[0]), MAX_REQUEST)
+        unread = min(int(lengths[0]), MAX_REQUEST)
         deadline = time.monotonic() + 0.2
-        while remaining:
-            self.connection.settimeout(_remaining(deadline))
-            chunk = self.rfile.read1(min(remaining, 65536))
+        while unread:
+            self.connection.settimeout(remaining(deadline))
+            chunk = self.rfile.read1(min(unread, 65536))
             if not chunk:
                 break
-            remaining -= len(chunk)
+            unread -= len(chunk)
 
     def _authorize(self, query):
         if not self.config.token:
@@ -330,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
             self.ocs_info += f" · 合并到请求 {flight.owner}"
             start = time.monotonic()
             try:
-                while not flight.done.wait(min(0.2, _remaining(deadline))):
+                while not flight.done.wait(min(0.2, remaining(deadline))):
                     if self._client_gone():
                         raise ProxyError(502, "等待合并请求时客户端已断开。")
             except TimeoutError:
@@ -371,7 +331,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.trace.upstream_status = None
             retry_after = None
             try:
-                with upstream(provider, model, body, False, _remaining(deadline),
+                # 单次建连和 TLS 握手最多 10 秒，为后续重连留出余量。
+                with upstream(provider, model, body, False, min(remaining(deadline), 10),
                               trace=self.trace, deadline=deadline, config=self.config,
                               on_usage=self._record_attempt, source="OCS") as (resp, usage, sock):
                     if 200 <= resp.status < 300:
@@ -478,23 +439,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.trace is not None:
             self.trace.raw_reply = raw
         try:
-            reply = format_reply(raw, source, p.protocol, as_array, count)
+            reply = format_reply(raw, source, p.protocol, as_array, count, request=data)
             if as_array:
                 answers, _ = reply_text(reply, source)
                 n = len(json.loads(answers))
                 self.ocs_info += f" · 作答 {n} 项"
                 if count and count != n:
-                    context = data.get("ocs_context") or {}
-                    hint = context.get("blank_count")
-                    if (type(hint) is int and 1 <= hint <= 100 and hint == count
-                            and context.get("type") in ("completion", "fill_blank")):
+                    if has_explicit_blank_count(data.get("ocs_context") or {}, count):
                         raise ValueError(f"答题框为 {count} 个，模型给出 {n} 项，已停止返回以免错位。")
                     note = f"题面估计 {count} 项，模型给出 {n} 项，请核对。"
                     self.ocs_info += f"（{note}）"
                     if self.trace is not None:
                         self.trace.warnings = (self.trace.warnings + "\n" + note).strip()
-            else:
-                validate_answer(data, source, reply_text(raw, p.protocol)[0])
         except ValueError as e:
             raise ProxyError(502, str(e)) from None
         self._reply(status, reply, cors=True)
@@ -511,20 +467,25 @@ class Handler(BaseHTTPRequestHandler):
                 if p.protocol == "anthropic" and limit_missing:
                     # 转换器自动补的 4096 不代表客户端指定了上限。
                     data["max_tokens"] = p.model_params.get("anthropic", {}).get("max_tokens", 4096)
+                elif (p.protocol == "chat" and "max_completion_tokens" in data
+                      and p.model_params.get("chat", {}).get("token_field") == "max_tokens"):
+                    # 跨协议只转换上限字段名，数值沿用客户端要求。原生 Chat 请求不改名。
+                    data["max_tokens"] = data.pop("max_completion_tokens")
             elif source != "genai":
                 data["model"] = model
             apply_model_params(p, data, override=False)
         except ValueError as e:
             raise ProxyError(400, str(e)) from None
 
+        deadline = None if streaming else time.monotonic() + self.config.timeout
         with upstream(p, model, data, streaming, self.config.timeout, config=self.config,
-                      on_usage=self.server.on_usage) as (resp, usage, _):
+                      on_usage=self.server.on_usage, deadline=deadline) as (resp, usage, sock):
             if not 200 <= resp.status < 300:
                 # 网关的错误体有时包含密钥、图片或原始请求。只回传状态和操作提示。
                 raise ProxyError(resp.status, status_tip(resp.status))
             if streaming:
                 return self._stream(resp, usage)
-            reply = read_json(resp, usage)
+            reply = read_json(resp, usage, sock=sock, deadline=deadline)
             if reply.get("error"):
                 raise ProxyError(502, "上游返回错误，请检查模型、服务商配置与额度。")
             if cross:
@@ -593,8 +554,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.report("未能生成本题报告，请查看本次请求的运行日志。")
             finally:
                 self.trace = None
-        self.server.report(f"{status}   {self.source} → {self.config.current.name}    "
-                           f"{elapsed:.2f} s    {self.ocs_info}  转换 {self.images[0]} · 跳过 {self.images[1]}  {detail}")
+        summary = (f"{status}   {self.source} → {self.config.current.name}    "
+                   f"{elapsed:.2f} s    {self.ocs_info}  转换 {self.images[0]} · 跳过 {self.images[1]}  {detail}")
+        self.server.report(clean_message(self.config, summary))
 
 
 class Server(ThreadingHTTPServer):
@@ -626,7 +588,7 @@ class Server(ThreadingHTTPServer):
                 request.sendall(b"HTTP/1.0 503 Busy\r\nContent-Length: 0\r\n\r\n")
                 request.shutdown(socket.SHUT_WR)
                 while True:
-                    request.settimeout(_remaining(deadline))
+                    request.settimeout(remaining(deadline))
                     if not request.recv(65536):
                         break
             self.shutdown_request(request)
@@ -659,16 +621,36 @@ class Proxy:
         self.estimate = estimate
         self.activity = Activity()
 
-    def apply(self, config: Settings):
+    def apply(self, config: Settings, *, persist=None):
         config.validate()
         if not config.providers:
             raise ValueError("请先添加服务商。")
+        config.current.validate_model(required=False)
         if self.server and self.server.server_port == config.port:
+            if persist is not None:
+                persist(config)
             self.server.config = config
             return
         new = Server(config, self.report, self.on_question, self.on_usage,
                      activity=self.activity, estimate=self.estimate)
-        threading.Thread(target=new.serve_forever, args=(0.1,), daemon=True).start()
+        # 先确认能绑定端口并启动线程。写入成功前不处理新端口的请求，也不停止原服务。
+        ready = threading.Event()
+        committed = False
+
+        def serve():
+            ready.wait()
+            if committed:
+                new.serve_forever(0.1)
+
+        try:
+            threading.Thread(target=serve, daemon=True).start()
+            if persist is not None:
+                persist(config)
+            committed = True
+        finally:
+            ready.set()
+            if not committed:
+                new.server_close()
         self.stop()
         self.server = new
 
