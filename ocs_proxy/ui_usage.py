@@ -6,12 +6,14 @@ from tkinter import messagebox, ttk
 
 from . import APP_NAME
 from .ui_controls import (ACCENT, DANGER, FIELD, FONT, INK, LINE, MUTED, PANEL, ResizeHost, SELECTED, SUCCESS,
-                          WHITE, icon, outline)
+                          TINT, WHITE, icon, outline)
 from .usage import METRICS, PERIODS, summarize
 
 
 PAGE = 100
 TABS = ("请求日志", "服务商", "模型")
+METRIC_ICONS = ("\ue8c7", "\ue8ab", "\ue9d9", "\ue8b1")
+BAR = "#73a6fa"
 
 
 def _clock(timestamp, fmt="%H:%M:%S"):
@@ -81,6 +83,7 @@ class UsageWindow(tk.Toplevel):
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="OCS-stats")
         self.pending = self.clearing = self.timer = self.query = None
         self.summary, self.rows = None, []
+        self._visible = {}
         self.metric, self.tab, self.page = 2, 0, 0
         self._styles()
         page = ResizeHost(self).content
@@ -103,6 +106,15 @@ class UsageWindow(tk.Toplevel):
         px = self.px
         self.header.configure(pady=px(4 if compact else 11))
         self.filters.pack_configure(pady=px(4 if compact else 10))
+        self.metric_strip.pack_configure(pady=px(4 if compact else 10))
+        self.chart.configure(height=px(58 if compact else 80))
+        self.chart.pack_configure(pady=px(3 if compact else 7))
+        style = ttk.Style(self)
+        style.configure("Usage.Treeview", rowheight=px(27 if compact else 34))
+        style.configure("UsageTab.TButton", padding=(px(12), px(4 if compact else 8)))
+        style.configure("UsageMetric.TButton", padding=(px(12), 0, px(12), px(2 if compact else 6)))
+        for b in self.metrics:
+            b.title.pack_configure(pady=(px(2 if compact else 6), 0))
         gap = px(6 if compact else 14)
         self.overview.grid_configure(pady=(gap, 0))
         self.table_box.grid_configure(pady=gap)
@@ -117,15 +129,19 @@ class UsageWindow(tk.Toplevel):
             key = "Usage" + kind + ".TButton"
             style.layout(key, [("Button.padding", {"sticky": "nsew", "children": [
                 ("Button.label", {"sticky": "nsew"})]})])
-            style.configure(key, anchor="w", width=0, padding=(px(14), px(4 if kind == "Metric" else 8)),
-                            font=(FONT, size, "bold"), foreground=MUTED, background=WHITE)
-            style.map(key, background=[("focus", SELECTED), ("active", PANEL), ("!active", WHITE)],
+            base = FIELD if kind == "Metric" else WHITE
+            padding = (px(12), 0, px(12), px(6)) if kind == "Metric" else (px(12), px(8))
+            style.configure(key, anchor="w", width=1 if kind == "Metric" else 0, padding=padding,
+                            font=(FONT, size, "bold"), foreground=MUTED, background=base)
+            selected = SELECTED if kind == "Metric" else WHITE
+            style.map(key, background=[("focus", TINT), ("selected", selected),
+                                       ("active", PANEL), ("!active", base)],
                       foreground=[("selected", ACCENT), ("active", INK),
                                   ("!selected", INK if kind == "Metric" else MUTED)])
-        style.configure("Usage.Treeview", rowheight=px(32), borderwidth=0, background=WHITE,
+        style.configure("Usage.Treeview", rowheight=px(34), borderwidth=0, background=WHITE,
                         fieldbackground=WHITE, bordercolor=WHITE, font=(FONT, 9))
         style.configure("Usage.Treeview.Heading", background=FIELD, foreground=MUTED,
-                        font=(FONT, 9), padding=(px(6), px(5)), borderwidth=0, relief="flat")
+                        font=(FONT, 9, "bold"), padding=(px(5), px(5)), borderwidth=0, relief="flat")
         style.map("Usage.Treeview", background=[("selected", SELECTED)], foreground=[("selected", INK)])
 
     def _header(self, page):
@@ -137,7 +153,7 @@ class UsageWindow(tk.Toplevel):
         self.clear_btn = ttk.Button(top, text="清空统计", command=self._clear, state="disabled",
                                     style="Usage.Delete.TButton")
         self.clear_btn.pack(side="right")
-        self.sync = ttk.Button(top, text="刷新", image=icon(self.master, "\ue72c", ACCENT, px(14)),
+        self.sync = ttk.Button(top, text="刷新", image=icon(self.master, "\ue72c", ACCENT, px(14), px(5)),
                                compound="left", command=self.refresh, style="Usage.Soft.TButton")
         self.sync.pack(side="right", padx=px(8))
         self.updated = _label(top, size=9)
@@ -159,23 +175,24 @@ class UsageWindow(tk.Toplevel):
         self.model.pack(side="right", padx=px(8))
         self.provider = _combo(bar, ["全部服务商"], 17, self._filter)
         self.provider.pack(side="right")
-        tk.Frame(parent, bg=LINE, height=1).pack(fill="x")
+        self.reset = ttk.Button(bar, text="重置筛选", command=self._range_changed, style="Usage.Soft.TButton")
 
     def _buttons(self, parent, names, action, large):
         px, buttons = self.px, []
         for i, name in enumerate(names):
-            box = tk.Frame(parent, bg=WHITE)
+            box = tk.Frame(parent, bg=FIELD if large else WHITE)
             if large:
                 parent.columnconfigure(i, weight=1, uniform="metrics")
-                box.grid(row=0, column=i, sticky="ew")
-                title = _label(box, name, 9, cursor="hand2")
-                title.pack(fill="x", padx=px(14), pady=(px(8), 0))
-                title.bind("<Button-1>", lambda _, i=i: action(i))
+                box.grid(row=0, column=i, sticky="ew", padx=px(4))
             else:
                 box.pack(side="left", fill="both")
             b = ttk.Button(box, text="—" if large else name, cursor="hand2",
                            style="UsageMetric.TButton" if large else "UsageTab.TButton",
                            command=lambda i=i: action(i))
+            if large:
+                b.title = _label(box, name, 9, cursor="hand2", compound="left")
+                b.title.pack(fill="x", padx=px(12), pady=(px(6), 0))
+                b.title.bind("<Button-1>", lambda _, button=b: button.invoke())
             b.pack(fill="both", expand=True)
             b.underline = tk.Frame(box, bg=WHITE, height=px(2))
             b.underline.pack(fill="x")
@@ -187,18 +204,18 @@ class UsageWindow(tk.Toplevel):
         box = self.overview = outline(page, px, edge=LINE, radius=12)
         box.grid(row=1, sticky="nsew", padx=px(18), pady=(px(14), 0))
         self._filters(box)
-        top = tk.Frame(box, bg=WHITE)
-        top.pack(fill="x", padx=px(4))
+        top = self.metric_strip = tk.Frame(box, bg=WHITE)
+        top.pack(fill="x", padx=px(10), pady=px(10))
         self.metrics = self._buttons(top, METRICS, self._metric_select, True)
-        tk.Frame(box, bg=LINE, height=1).pack(fill="x")
         line = tk.Frame(box, bg=WHITE)
-        line.pack(fill="x", padx=px(17), pady=(px(7), 0))
+        line.pack(fill="x", padx=px(14))
         self.caption = _label(line, size=9, bold=True, color=INK)
         self.caption.pack(side="left")
+        self.peak = _label(line, size=9, color=ACCENT)
         self.detail = _label(line, size=9)
         self.detail.pack(side="right")
-        self.chart = c = tk.Canvas(box, bg=WHITE, bd=0, highlightthickness=0, height=px(64), width=1)
-        c.pack(fill="both", expand=True, padx=px(14), pady=px(6))
+        self.chart = c = tk.Canvas(box, bg=WHITE, bd=0, highlightthickness=0, height=px(80), width=1)
+        c.pack(fill="both", expand=True, padx=px(14), pady=px(7))
         c.bind("<Configure>", lambda _: self._draw())
         c.bind("<Motion>", self._hover)
         c.bind("<Leave>", lambda _: self._hover(None))
@@ -211,9 +228,9 @@ class UsageWindow(tk.Toplevel):
         tabs = tk.Frame(box, bg=WHITE)
         tabs.pack(fill="x", padx=px(8), pady=(px(2), 0))
         self.tabs = self._buttons(tabs, TABS, self._tab_select, False)
-        self.failures = _label(tabs, size=9, color=DANGER)
+        self.failures = _label(tabs, size=9, color=DANGER, bold=True)
         self.failures.pack(side="right", padx=(0, px(8)))
-        self.successes = _label(tabs, size=9, color=SUCCESS)
+        self.successes = _label(tabs, size=9, color=SUCCESS, bold=True)
         self.successes.pack(side="right")
         foot = tk.Frame(box, bg=WHITE)
         foot.pack(side="bottom", fill="x", padx=px(12), pady=px(3))
@@ -232,8 +249,8 @@ class UsageWindow(tk.Toplevel):
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         tree.pack(fill="both", expand=True)
-        tree.tag_configure("alternate", background=PANEL)
-        tree.tag_configure("failed", foreground=DANGER)
+        tree.tag_configure("alternate", background=FIELD)
+        tree.tag_configure("failed", foreground=DANGER, background="#fff2f1")
         tree.bind("<Double-Button-1>", self._details)
         tree.bind("<Return>", self._details)
         self.empty = _label(tree, "正在读取统计…")
@@ -249,6 +266,7 @@ class UsageWindow(tk.Toplevel):
 
     def _filter(self):
         self.page = 0
+        self._visible.clear()
         self.tree.yview_moveto(0)
         self.refresh()
 
@@ -273,6 +291,10 @@ class UsageWindow(tk.Toplevel):
         now = time.time()
         self.query = self._query()
         _, period, *filters = self.query
+        if any(value is not None for value in filters):
+            self.reset.pack(side="left", padx=self.px(8))
+        else:
+            self.reset.pack_forget()
         _, count, seconds = PERIODS[period]
         self.version = self.store.version, self.pricing.version
         self.last_refresh = time.monotonic()
@@ -300,7 +322,7 @@ class UsageWindow(tk.Toplevel):
             if self._query() != self.query:
                 self._range_changed()
             else:
-                self.sync.configure(text="  刷新", state="normal")
+                self.sync.configure(text="刷新", state="normal")
                 if job.exception():
                     self.updated.configure(text="")
                     self._show(summarize([], time.time(), self.period.current()))
@@ -334,13 +356,18 @@ class UsageWindow(tk.Toplevel):
         self.failures.configure(text=f"    失败  {total - success:,}" if total > success else "")
         self.footnote.configure(text="成功按上游 HTTP 状态统计    ≈ 官方价估算    * 数据不全    — 未知    双击查看明细")
         self._draw()
-        self._page()
+        self._page(preserve=True)
 
-    @staticmethod
-    def _highlight(buttons, selected):
+    def _highlight(self, buttons, selected):
         for i, b in enumerate(buttons):
             b.state(["selected" if i == selected else "!selected"])
-            b.underline.configure(bg=ACCENT if i == selected else WHITE)
+            if buttons is self.metrics:
+                color = ACCENT if i == selected else MUTED
+                bg = SELECTED if i == selected else FIELD
+                b.master.configure(bg=bg)
+                b.title.configure(fg=color, bg=bg, image=icon(self.master, METRIC_ICONS[i], color,
+                                                              self.px(14), self.px(6)))
+            b.underline.configure(bg=ACCENT if i == selected else b.master["bg"])
 
     def _metric_select(self, metric):
         self.metric = metric
@@ -350,26 +377,36 @@ class UsageWindow(tk.Toplevel):
     def _draw(self):
         c, px, result, metric = self.chart, self.px, self.summary, self.metric
         c.delete("all")
+        self.peak.pack_forget()
+        self._axis = None
         if result is None:
             return
         interval = "小时" if result.interval == 3600 else "天"
         self.caption.configure(text=f"{METRICS[metric]}  ·  每{interval}")
-        self._axis = None
         self._hover(None)
         width, height = c.winfo_width(), c.winfo_height()
         values = [b.values[metric] for b in result.buckets]
         maximum = max((v for v in values if v is not None), default=0)
-        top, bottom = px(11), height - px(25)
+        fmt = "%H:%M" if result.interval == 3600 else "%m/%d"
+        top, bottom = px(10), height - px(22)
         if bottom <= top or width <= px(100):
             return
         start = px(78 if metric == 0 else 50)
         step = (width - start) / len(values)
-        ticks = 2 if bottom - top >= px(52) and (metric not in (1, 2) or maximum >= 2) else 1
-        if metric == 3:
-            maximum = 1
-        elif metric in (1, 2):
-            maximum = max(1, maximum + maximum % ticks)
+        ticks = 4 if bottom - top >= px(115) else 2 if bottom - top >= px(48) else 1
         empty = not result.rows or result.total.values[metric] is None
+        peak = values.index(maximum) if maximum and not empty else None
+        if peak is not None:
+            stamp = _clock(result.since + peak * result.interval, fmt)
+            self.peak.configure(text=f"峰值  {_metric(result.buckets[peak], metric, True)}  ·  {stamp}")
+            self.peak.pack(side="left", padx=px(16))
+        if metric == 3:
+            maximum = next((v for v in (.05, .1, .25, .5) if 0 < maximum <= v), 1)
+        elif metric in (1, 2):
+            ticks = max(1, min(ticks, maximum))
+            maximum = max(1, ((maximum + ticks - 1) // ticks) * ticks)
+        elif maximum < .00001:
+            ticks = 1
         if empty:
             ticks = 1
         else:
@@ -383,29 +420,41 @@ class UsageWindow(tk.Toplevel):
                 label = _value(metric, int(value) if metric in (1, 2) else value, True)
                 c.create_text(start - px(7), y, anchor="e", fill=MUTED, font=(FONT, 8), text=label)
         if empty:
-            message = "该时段暂无请求" if not result.rows else "当前请求没有可用的" + METRICS[metric] + "数据"
+            if result.rows:
+                message = "当前请求没有可用的" + METRICS[metric] + "数据"
+            else:
+                message = "暂无匹配的请求" if any(result.choices) else "该时段暂无请求"
             c.create_text(width / 2, (top + bottom) / 2, font=(FONT, 10), text=message, fill=MUTED)
-        fmt = "%H:%M" if result.interval == 3600 else "%m/%d"
-        stride = max(1, int(px(40) / step) + 1)
+        stride = int(px(47) / step) + 1
         for i, v in enumerate(values):
             x = start + (i + 0.5) * step
-            if i % stride == 0:
-                c.create_text(x, bottom + px(14), text=_clock(result.since + i * result.interval, fmt),
-                              font=(FONT, 8), fill=MUTED)
-            if v:
-                half = min(step * .32, px(28))
+            # 右端始终有最新刻度，窄屏上的末尾时间不能越出画布。
+            if (len(values) - 1 - i) % stride == 0:
+                c.create_text(min(x, width - px(20)), bottom + px(13),
+                              text=_clock(result.since + i * result.interval, fmt),
+                              font=(FONT, 8), fill=MUTED, tags="time")
+            if empty or not result.buckets[i].requests:
+                continue
+            if v is None:
+                c.create_text(x, bottom - px(7), text="—", fill=MUTED, font=(FONT, 9), tags="unknown")
+            elif v == 0:
+                c.create_line(x - px(4), bottom, x + px(4), bottom, width=px(2), fill=ACCENT, tags="zero")
+            else:
+                half = min(step * .29, px(28))
                 y = bottom - max(2, (bottom - top) * (v / maximum))
                 left, right = x - half, x + half
-                r = min(px(4), bottom - y, half)
+                r = min(px(5), bottom - y, half)
                 c.create_polygon(left, bottom, left, bottom, left, y + r, left, y, left + r, y,
                                  right - r, y, right, y, right, y + r, right, bottom, right, bottom,
-                                 smooth=True, fill=ACCENT, tags=f"b{i}")
+                                 smooth=True, fill=ACCENT if i == peak else BAR,
+                                 tags=(f"b{i}", "peak" if i == peak else "bar"))
 
     def _hover(self, event):
         result, metric = self.summary, self.metric
         if not result:
             return
-        self.chart.itemconfigure("current_bar", fill=ACCENT)
+        self.chart.itemconfigure("current_bar", fill=BAR)
+        self.chart.itemconfigure("peak", fill=ACCENT)
         self.chart.dtag("current_bar")
         self.chart.itemconfigure("bucket", state="hidden")
         if event and self._axis:
@@ -420,13 +469,16 @@ class UsageWindow(tk.Toplevel):
                 start = result.since + i * result.interval
                 end = start + result.interval
                 fmt = "%m/%d %H:%M"
-                self.detail.configure(text=f"{_clock(start, fmt)} – {_clock(end, fmt)}     "
-                                           f"{METRICS[metric]}   {_metric(result.buckets[i], metric)}")
+                bucket = result.buckets[i]
+                value = f"{METRICS[metric]}   {_metric(bucket, metric)}" if bucket.requests else "无请求"
+                self.detail.configure(text=f"{_clock(start, fmt)} – {_clock(end, fmt)}     {value}",
+                                      fg=ACCENT)
                 return
         known = result.total.coverage[metric]
         coverage = f"      数据覆盖  {known:,} / {result.total.requests:,} 次请求" if metric != 1 else ""
         label = "整体命中率" if metric == 3 else "合计"
-        self.detail.configure(text=f"{label}  {_metric(result.total, metric)}{coverage}" if result.rows else "")
+        self.detail.configure(text=f"{label}  {_metric(result.total, metric)}{coverage}" if result.rows else "",
+                              fg=MUTED)
 
     def _tab_select(self, tab):
         self.tab, self.page = tab, 0
@@ -448,7 +500,7 @@ class UsageWindow(tk.Toplevel):
         self._page()
         self.tree.yview_moveto(0)
 
-    def _page(self):
+    def _page(self, *, preserve=False):
         tree, data = self.tree, self.summary
         if not data:
             self.empty.place(relx=.5, rely=.65, anchor="center")
@@ -464,8 +516,14 @@ class UsageWindow(tk.Toplevel):
         self.prev.configure(state="normal" if self.page else "disabled")
         self.next.configure(state="normal" if self.page + 1 < pages else "disabled")
         offset = self.page * PAGE
-        top = tree.yview()[0]
-        tree.delete(*tree.get_children())
+        # 估价和后台请求会自动刷新列表。按请求快照或分组名保留选区，避免新增行挪走阅读位置。
+        previous = tree.get_children()
+        top = round(tree.yview()[0] * len(previous))
+        selection = tree.selection()
+        selected = self._visible.get(selection[0]) if preserve and selection else None
+        anchor = self._visible.get(previous[top]) if preserve and 0 < top < len(previous) else None
+        tree.delete(*previous)
+        self._visible.clear()
         if not items:
             self.empty.configure(text="暂无匹配的请求")
             self.empty.place(relx=.5, rely=.65, anchor="center")
@@ -475,9 +533,10 @@ class UsageWindow(tk.Toplevel):
             tags = ("alternate",) if i % 2 else ()
             if self.tab:
                 name, stats = item
-                tree.insert("", "end", values=(name, f"{stats.requests:,}", f"{stats.success / stats.requests:.1%}",
-                                               _metric(stats, 0), _metric(stats, 2), _metric(stats, 3),
-                                               f"{stats.elapsed / stats.requests:.2f}s"), tags=tags)
+                key = name
+                values = (name, f"{stats.requests:,}", f"{stats.success / stats.requests:.1%}",
+                          _metric(stats, 0), _metric(stats, 2), _metric(stats, 3),
+                          f"{stats.elapsed / stats.requests:.2f}s")
             else:
                 cost = _value(0, data.costs[i])
                 if data.costs[i] is not None and item.cost_usd is None:
@@ -485,11 +544,20 @@ class UsageWindow(tk.Toplevel):
                 elif data.costs[i] is None and item.total_tokens is not None:
                     cost = "未定价"
                 counts = (_value(2, t) for t in (item.input_tokens, item.output_tokens, item.cached_tokens))
-                tree.insert("", "end", values=(_clock(item.started, "%m/%d %H:%M:%S"), item.source,
-                                               item.provider, item.model, item.status, cost, *counts,
-                                               f"{item.elapsed:.2f}s"),
-                            tags=tags if 200 <= item.status < 300 else (*tags, "failed"))
-        tree.yview_moveto(top)
+                key = item
+                values = (_clock(item.started, "%m/%d %H:%M:%S"), item.source, item.provider,
+                          item.model, item.status, cost, *counts, f"{item.elapsed:.2f}s")
+                if not 200 <= item.status < 300:
+                    tags = ("failed",)
+            row = tree.insert("", "end", values=values, tags=tags)
+            self._visible[row] = key
+            if selected == key:
+                tree.selection_set(row)
+                tree.focus(row)
+                selected = None
+            if anchor == key:
+                top, anchor = i - offset, None
+        tree.yview_moveto(top / len(self._visible) if preserve else 0)
 
     def _details(self, event):
         tree = self.tree

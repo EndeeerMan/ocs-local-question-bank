@@ -167,6 +167,74 @@ class UsageWindowTests(unittest.TestCase):
         self._wait(lambda: not win.rows)
         self.assertEqual(win.summary.total.requests, 0)
 
+    def test_refresh_preserves_selection_and_position_not_row_index(self):
+        win = self._open()
+        rows = [replace(self.row, started=self.row.started-i, model=f"m{i}") for i in range(65)]
+        now = time.time()
+        win._show(summarize(rows, now))
+        tree = win.tree
+        selected = tree.get_children()[26]
+        tree.selection_set(selected)
+        tree.focus(selected)
+        tree.yview_moveto(.36)
+        self.root.update()
+
+        def first_visible():
+            items = tree.get_children()
+            return tree.set(items[round(tree.yview()[0] * len(items))], "模型")
+
+        first = first_visible()
+        win._show(summarize([replace(self.row, started=now, model="new"), *rows], now))
+        self.root.update()
+        self.assertEqual(first_visible(), first)
+        self.assertEqual(tree.set(tree.focus(), "模型"), "m26")
+        self.assertEqual(tree.selection(), (tree.focus(),))
+        win.tabs[1].invoke()
+        self.assertFalse(tree.selection())
+        self.assertEqual(tree.yview()[0], 0)
+
+    def test_chart_distinguishes_missing_zero_peak_and_empty_buckets(self):
+        win = self._open()
+        now = time.time()
+        rows = [self.row, replace(self.row, started=now-4000, total_tokens=0),
+                replace(self.row, started=now-8000, total_tokens=None)]
+        win._show(summarize(rows, now))
+        self.root.update()
+        chart = win.chart
+        for tag in ("unknown", "zero", "peak"):
+            self.assertEqual(len(chart.find_withtag(tag)), 1, tag)
+        self.assertIn("103", win.peak["text"])
+        for tick in chart.find_withtag("time"):
+            self.assertLessEqual(chart.bbox(tick)[2], chart.winfo_width())
+        start, step, *_ = win._axis
+        for i, text in ((0, "无请求"), (21, "—"), (22, "0"), (23, "103")):
+            chart.event_generate("<Motion>", x=int(start + (i + .5) * step), y=10)
+            self.assertTrue(win.detail["text"].endswith(text))
+        win._show(summarize([rows[2]], now))
+        self.assertFalse(chart.find_withtag("peak"))
+        self.assertFalse(win.peak.winfo_manager())
+        self.assertEqual(win.metrics[2]["text"], "—")
+
+    def test_reset_filters_keeps_period_and_metric(self):
+        self.store.record(self.row)
+        self.store.record(replace(self.row, provider="B", status=500))
+        win = self._open()
+        win.period.current(2)
+        win._range_changed()
+        self._wait(lambda: win.pending is None)
+        win.metrics[0].invoke()
+        win.status.current(1)
+        win._filter()
+        self._wait(lambda: win.pending is None)
+        self.assertEqual(len(win.rows), 1)
+        self.assertTrue(win.reset.winfo_ismapped())
+        self.assertEqual(win.reset.winfo_reqwidth(), win.reset.winfo_width())
+        win.reset.invoke()
+        self._wait(lambda: win.pending is None)
+        self.assertEqual(len(win.rows), 2)
+        self.assertFalse(win.reset.winfo_ismapped())
+        self.assertEqual((win.period.current(), win.metric), (2, 0))
+
     def test_immediate_refresh_after_directory_change_resets_old_filters(self):
         self.store.record(self.row)
         win = self._open()

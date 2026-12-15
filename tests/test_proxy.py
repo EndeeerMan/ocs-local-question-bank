@@ -44,6 +44,12 @@ class FakeProvider(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+def loopback_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 class ProxyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -52,9 +58,7 @@ class ProxyTests(unittest.TestCase):
         threading.Thread(target=cls.up.serve_forever, args=(0.05,), daemon=True).start()
         cls.addClassCleanup(cls.up.server_close)
         cls.addClassCleanup(cls.up.shutdown)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            cls.port = sock.getsockname()[1]
+        cls.port = loopback_port()
         cls.logs = []
         cls.proxy = Proxy(cls.logs.append)
         cls.addClassCleanup(cls.proxy.stop)
@@ -229,11 +233,15 @@ class ProxyTests(unittest.TestCase):
 
     def test_summary_redacts_provider_name_before_delivery_to_the_ui(self):
         from queue import Queue
-        self.use(name="备用 up+secret", key="up+secret")
+        # 响应发完后才写摘要。隔离回调，防止收到共享代理上一个请求的迟到日志。
         received = Queue()
-        with patch.object(self.proxy.server, "report", received.put):
-            self.assertEqual(self.call()[0], 200)
-            message = received.get(timeout=3)
+        self.proxy = Proxy(received.put)
+        self.addCleanup(self.proxy.stop)
+        self.port = loopback_port()
+        self.use(name="备用 up+secret", key="up+secret")
+        self.assertEqual(self.call()[0], 200)
+        message = received.get(timeout=3)
+        self.assertTrue(message.startswith("200 "))
         self.assertIn("备用", message)
         self.assertNotIn("up+secret", message)
 

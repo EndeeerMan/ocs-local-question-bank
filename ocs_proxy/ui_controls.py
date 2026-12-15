@@ -1,4 +1,4 @@
-"""校园工具的浅色桌面样式。保留 ttk 控件原有的键盘、焦点和输入行为。"""
+"""桌面配色、导航和通用控件。保留 ttk 原有的键盘、焦点和输入行为。"""
 import ctypes
 import math
 import sys
@@ -17,10 +17,11 @@ except ImportError:
 
 
 FONT = "Microsoft YaHei UI"
-INK, MUTED, ACCENT, TINT = "#1c202a", "#656d7d", "#1267d6", "#eaf3ff"
-PANEL, WHITE, FIELD, LINE = "#f5f6f8", "#ffffff", "#f9fafb", "#e1e4ea"
-SUCCESS, DANGER = "#047857", "#bc363c"
-DISABLED, SELECTED, BLUE, CONTROL = "#eff1f4", "#edf6ff", "#4398fa", "#474e5d"
+INK, MUTED, ACCENT, TINT = "#17243d", "#5e6d83", "#2563eb", "#eaf1ff"
+PANEL, WHITE, FIELD, LINE = "#f2f5fa", "#ffffff", "#f7f9fc", "#dce4f0"
+SUCCESS, DANGER = "#07826b", "#be3947"
+DISABLED, SELECTED, BLUE, CONTROL = "#edf1f7", "#f0f6ff", "#729fff", "#374964"
+RAIL, NAV_TEXT, NAV_MUTED, NAV_LINE = "#172641", "#e2ebfa", "#a7bad7", "#304360"
 _GUI_INMOVESIZE = 0x0002
 
 
@@ -119,35 +120,37 @@ def app_icon(root, size):
     return root._brand
 
 
-def protocol_icon(root, protocol, size, gap=0):
+def protocol_icon(root, protocol, size, gap=0, *, dark=False):
     """根据接口类型绘制本地图标，不向用户的站点请求图标。"""
     if not Image:
         return ""
-    key = "protocol", protocol, size, gap
+    key = "protocol", protocol, size, gap, dark
     cache = root._campus_images
     if key in cache:
         return cache[key]
     art = Image.new("RGBA", (96, 96))
     draw = ImageDraw.Draw(art)
     if protocol == "chat":
-        draw.rounded_rectangle((3, 8, 92, 77), 25, "#0b9a7c")
-        draw.polygon([(21, 63), (21, 91), (53, 69)], "#0b9a7c")
+        green = "#4bdec4" if dark else "#0b9a7c"
+        draw.rounded_rectangle((3, 8, 92, 77), 25, green)
+        draw.polygon([(21, 63), (21, 91), (53, 69)], green)
         for x in (26, 48, 70):
-            draw.ellipse((x-5, 38, x+5, 48), WHITE)
+            draw.ellipse((x-5, 38, x+5, 48), RAIL if dark else WHITE)
     elif protocol == "responses":
-        draw.rounded_rectangle((3, 7, 92, 88), 22, "#323846")
-        draw.line([(23, 29), (42, 47), (23, 65)], WHITE, 8, joint="curve")
-        draw.line([(49, 64), (73, 64)], WHITE, 8)
+        draw.rounded_rectangle((3, 7, 92, 88), 22, "#c9dcff" if dark else "#325eaf")
+        stroke = RAIL if dark else WHITE
+        draw.line([(23, 29), (42, 47), (23, 65)], stroke, 8, joint="curve")
+        draw.line([(49, 64), (73, 64)], stroke, 8)
     elif protocol == "anthropic":
         for i in range(12):
             angle = (i+.5) * math.pi / 6
             x, y = math.cos(angle), math.sin(angle)
-            draw.line((48, 48, 48+46*x, 48+46*y), "#de7145", 9)
+            draw.line((48, 48, 48+46*x, 48+46*y), "#ffb184" if dark else "#d96732", 9)
     else:  # Gemini
         for y in range(96):
             # 四角星的两边是相切的圆弧。
             w = 48 - math.sqrt(48**2 - min(y, 96-y)**2)
-            draw.line((48-w, y, 48+w, y), (61+y, 140-y, 242))
+            draw.line((48-w, y, 48+w, y), (143+y, 205-y, 255) if dark else (61+y, 140-y, 242))
     image = Image.new("RGBA", (size + gap, size))
     image.paste(art.resize((size, size), Image.Resampling.LANCZOS))
     cache[key] = ImageTk.PhotoImage(image, master=root)
@@ -273,8 +276,8 @@ def configure(root, px):
                         font=(FONT, 9), padding=(px(9), px(3)))
     for name, bg, hover, pressed, fg, edge in (
         ("TButton", WHITE, PANEL, LINE, CONTROL, "#d7dbe2"),
-        ("Main.TButton", ACCENT, "#095cc5", "#0649a9", WHITE, None),
-        ("Add.TButton", "#f56b14", "#e55b0a", "#c64c00", WHITE, None),
+        ("Main.TButton", ACCENT, "#1c53d2", "#1744b4", WHITE, None),
+        ("Add.TButton", ACCENT, "#1c53d2", "#1744b4", WHITE, None),
         ("Soft.TButton", TINT, "#dfeafe", "#d1e1fc", ACCENT, None),
         ("Delete.TButton", "#fff2f1", "#ffe5e3", "#fbd6d5", DANGER, None),
         ("Tool.TButton", WHITE, PANEL, LINE, CONTROL, None),
@@ -299,22 +302,22 @@ def configure(root, px):
     style.configure("Main.TButton", font=(FONT, 10, "bold"), padding=(px(16), px(8)))
     style.configure("Add.TButton", font=(FONT, 10, "bold"), padding=(px(15), px(8)))
     if rounded:
-        rounded("Campus.nav", 8, (PANEL,), ("focus", ("#e1ebfc", ACCENT)),
-                ("selected", ("#e1ebfc",)), ("pressed", (LINE,)), ("active", ("#ebedf1",)),
-                background=PANEL)
+        rounded("Campus.nav", 9, (RAIL,), ("focus", ("#284579", "#aacbff")),
+                ("selected", (ACCENT,)), ("pressed", (NAV_LINE,)), ("active", ("#223657",)),
+                background=RAIL)
     for kind in ("Button", "Radiobutton"):
         name = "Nav.T" + kind
         inner = [(kind + ".padding", {"sticky": "nsew", "children": [
             (kind + ".label", {"sticky": "w"})]})]
-        style.configure(name, width=0, anchor="w", foreground=CONTROL, background=PANEL,
+        style.configure(name, width=0, anchor="w", foreground=NAV_TEXT, background=RAIL,
                         padding=(px(12), px(8)), font=(FONT, 10))
-        style.map(name, foreground=[("selected", ACCENT), ("active", INK)])
+        style.map(name, foreground=[("selected", WHITE), ("active", WHITE)])
         if rounded:
             style.layout(name, [("Campus.nav", {"sticky": "nsew", "children": inner})])
-            outside(name, PANEL)
+            outside(name, RAIL)
         else:
             style.layout(name, inner)
-            style.map(name, background=[("selected", "#e1ebfc"), ("focus", LINE), ("active", LINE)])
+            style.map(name, background=[("selected", ACCENT), ("focus", NAV_LINE), ("active", NAV_LINE)])
     for name in ("TEntry", "TCombobox"):
         if rounded:
             outside(name, WHITE)

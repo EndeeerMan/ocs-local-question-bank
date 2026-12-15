@@ -262,6 +262,87 @@ class CampusWindowTests(unittest.TestCase):
         self.assertEqual(app.name.get(), "未保存的新服务商")
         self.assertEqual(len(app.config.providers), 2)
 
+    def test_search_reuses_cards_and_invalidates_changed_hidden_provider(self):
+        app = self.app
+        cards = app.cards
+        first = cards.rows.copy()
+        with patch.object(cards, "_row", wraps=cards._row) as create:
+            for query in ("服", "服务", "服务商", "备用", "没有匹配", "备用"):
+                cards.query.set(query)
+                self.root.update()
+            self.assertEqual(cards.rows, {1: first[1]})
+            create.assert_not_called()
+            changed = replace(app.config.current, name="新名称")
+            app.config = replace(app.config, providers=[changed, app.config.providers[1]])
+            app._refresh()
+            self.assertFalse(first[0].winfo_exists())
+            cards.query.set("")
+            self.root.update()
+            self.assertIs(cards.rows[1], first[1])
+            self.assertIn("新名称", [item["text"] for item in children(cards.rows[0], tk.Label)])
+            create.assert_called_once()
+        self.save.assert_not_called()
+
+    def test_last_card_remains_visible_after_back_and_activation(self):
+        app = self.app
+        providers = [replace(app.config.current, name=f"供应商 {i}") for i in range(15)]
+        app.config = replace(app.config, providers=providers)
+        app._select(0)
+        self.root.update()
+        canvas = app.cards.canvas
+        canvas.yview_moveto(1)
+        self.root.update()
+        self.assertGreater(canvas.yview()[0], 0)
+        app.edit_provider(14)
+        self.root.update()
+        for action in (app.back, lambda: app.activate(14)):
+            action()
+            self.root.update()
+            row = app.cards.rows[14]
+            self.assertEqual(canvas.yview()[1], 1)
+            self.assertLessEqual(row.winfo_rooty() + row.winfo_height(), canvas.winfo_rooty() + canvas.winfo_height())
+        self.assertEqual(app.config.active, 14)
+        self.save.assert_called_once()
+
+    def test_editor_moves_advanced_controls_and_keeps_draft(self):
+        app, root = self.app, self.root
+        root.maxsize(2000, 1500)
+        app.edit_provider(1)
+        app.model.set("新模型")
+        draft = app._provider()
+        for width, height, wide in ((1030, 690, True), (720, 490, False), (1030, 690, True)):
+            with self.subTest(width=width):
+                root.geometry(f"{app.px(width)}x{app.px(height)}")
+                root.update()
+                self._settle(app.page.master)
+                root.update()
+                self.assertEqual(app.advanced_card.winfo_ismapped(), wide)
+                self.assertEqual(app.form_title.winfo_ismapped(), wide)
+                for button in (app.params_btn, app.prompt_btn, app.advanced):
+                    self.assertTrue(button.winfo_ismapped())
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                self.assertIn("未保存", app.draft_status["text"])
+                self.assertEqual(app._provider(), draft)
+        app.model.set(app.original.model)
+        self.assertEqual(app.draft_status["text"], "")
+        self.save.assert_not_called()
+
+    def test_copy_actions_follow_model_and_local_address_validity(self):
+        app = self.app
+        app.edit_provider(0)
+        app.model.set("")
+        self.assertTrue(app.copy_config.instate(["disabled"]))
+        self.assertTrue(app.copy_address.instate(["!disabled"]))
+        app.protocol.set(PROTOCOLS["genai"])
+        app.model.set("models/")
+        self.assertTrue(app.copy_config.instate(["disabled"]))
+        self.assertTrue(app.copy_address.instate(["disabled"]))
+        self.assertIn("模型名", app.preview["text"])
+        app.model.set(app.original.model)
+        app.protocol.set(PROTOCOLS[app.original.protocol])
+        self.assertTrue(app.copy_address.instate(["!disabled"]))
+        self.assertTrue(app.copy_config.instate(["!disabled"]))
+
     def test_many_cards_scroll_and_filtered_delete_preserves_active(self):
         app = self.app
         providers = [replace(app.config.current, name=f"供应商 {i}") for i in range(18)]
